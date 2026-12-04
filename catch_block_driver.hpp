@@ -60,7 +60,8 @@ struct CatchBlockPairTargets
   };
   struct Pitch
   {
-    CatchBlockJ4310::PosVel pos_vel{0.0f, 0.15f};
+    constexpr Pitch(float speed_rad_s) : pos_vel{0.0f, speed_rad_s} {}
+    CatchBlockJ4310::PosVel pos_vel;
     bool submit = false;
   };
 
@@ -92,7 +93,8 @@ class CatchBlockDriver
 {
 public:
   /** @brief 注册八轴 CAN 驱动。 @note 由应用在启动调度前调用。 */
-  void Init(volatile CatchBlockDebug &debug, float pitch_acceleration_rad_s2);
+  void Init(volatile CatchBlockDebug &debug, float pitch_acceleration_rad_s2,
+            float pitch_speed_gain);
   /** @brief 按 CAN ID 取控制器。 @note Start 中配置 C610 ID 1–6、J4310 ID 7–8。 */
   MotorDJI &M2006Motor(uint8_t id) { return m2006_[id - 1].Motor(); }
   ADRC &PitchAdrc(uint8_t id) { return j4310_[id - 7].Controller(); }
@@ -154,7 +156,7 @@ private:
   class J4310
   {
   public:
-    void Init(uint8_t id, float acceleration_rad_s2);
+    void Init(uint8_t id, float acceleration_rad_s2, float speed_gain);
     void Run(volatile CatchBlockJ4310 &debug, bool disable_all);
     ADRC &Controller() { return adrc_; }
   private:
@@ -165,6 +167,7 @@ private:
     uint32_t last_speed_send_ms_ = 0;
     float last_rad_s_ = 0.0f;
     float acceleration_rad_s2_ = 0.0f;
+    float speed_gain_ = 0.0f;
     bool enabled_ = false;
     bool zero_settling_ = false;
   };

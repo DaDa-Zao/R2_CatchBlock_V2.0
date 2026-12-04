@@ -1,19 +1,23 @@
 #include "catch_block.hpp"
 
+static constexpr float default_pitch_speed_rad_s = 20.0f;
+
 volatile CatchBlockDebug CatchBlock::debug{
     false, // 全部失能标志。
-    {}, // 双轴目标。
+    {{}, {}, {}, {default_pitch_speed_rad_s}}, // 双轴目标。
     {}, // 双轴使能指令初始为 -1。
     {{-1}}, {{+1}}, // 左右升降
     {{-1}}, {{+1}}, // 左右开合
     {{-1}}, {{+1}}, // 左右输送
-    {{+1}, {0.0f, 15.0f}}, {{-1}, {0.0f, 15.0f}},
+    {{+1}, {0.0f, default_pitch_speed_rad_s}},
+    {{-1}, {0.0f, default_pitch_speed_rad_s}},
 };
 
 void CatchBlock::Start()
 {
   constexpr float pitch_acceleration_rad_s2 = 3.0f;
-  driver_.Init(debug, pitch_acceleration_rad_s2);
+  constexpr float pitch_speed_gain = 8.0f; // 单位 (rad/s)/A。
+  driver_.Init(debug, pitch_acceleration_rad_s2, pitch_speed_gain);
 
   // 左升降，C610 ID 1。
   driver_.M2006Motor(1).ConfigADRC()
