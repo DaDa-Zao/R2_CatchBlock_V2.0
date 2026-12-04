@@ -1,198 +1,175 @@
 #pragma once
 
-#include <stdint.h>
+#include "adrc.hpp"
+#include "motor_dji.hpp"
+#include "motor_dm_driver.hpp"
 
-namespace CatchBlock
+struct CatchBlockMotor
 {
-// 轴号供 Keil Watch 选轴，顺序与 README 一致。
-enum class Axis : uint32_t
-{
-  LeftLift,   // 左滑车升降
-  LeftClamp,  // 左夹爪开合
-  LeftFeed,   // 左皮带输送
-  RightLift,  // 右滑车升降
-  RightClamp, // 右夹爪开合
-  RightFeed,  // 右皮带输送
-  LeftPitch,  // 左长臂俯仰
-  RightPitch  // 右长臂俯仰
+  constexpr CatchBlockMotor(int8_t sign) : direction(sign) {}
+  int8_t direction; // +1 同电机坐标，-1 反向。
+  bool enable_flag = false;
 };
 
-// Watch 单轴命令，编号与 README 一致。
-enum class Command : uint32_t
+struct CatchBlockM2006
 {
-  None,         // 空命令
-  Init,         // 初始化所选轴
-  Apply,        // 应用本轴调参值
-  Enable,       // 请求使能
-  MoveRelative, // 相对当前位置移动
-  RunSpeed,     // 按目标转速输送
-  MoveAbsolute, // 俯仰移至绝对角度
-  Stop,         // 停止当前动作
-  Disable,      // 撤销目标并失能
-  AckFault      // 人工确认故障
+  constexpr CatchBlockM2006(CatchBlockMotor settings) : motor(settings) {}
+  CatchBlockMotor motor;
+  float position = 0.0f; // 升降为绝对位置，开合为单次相对步进，单位为转子 code。
+  int32_t position_code = 0; // 实测位置，机构方向。
+  float current_a = 0.0f; // 电调反馈电流，保留反馈字符号。
 };
 
-// 单次命令的处理结果。
-enum class Result : uint32_t
+struct CatchBlockFeed
 {
-  Ok,                 // 命令已接受
-  InvalidAxis,        // 轴号无效
-  InvalidCommand,     // 命令编号无效
-  WrongState,         // 当前状态不允许此命令
-  AlreadyInitialized, // 本轴已执行过初始化
-  NoBus,              // 所选轴的 CAN 总线不可用
-  NotConfigured,      // 本轴参数尚未应用
-  InvalidTuning,      // 调参值未通过校验
-  NoFeedback,         // 缺少有效的新反馈
-  InvalidTarget,      // 目标无效或当前位置越界
-  WrongAxisType,      // 本轴不支持此动作
-  DeviceFault,        // 设备状态不满足操作条件
-  RegistrationFailed  // 电机注册失败
+  constexpr CatchBlockFeed(CatchBlockMotor settings) : motor(settings) {}
+  CatchBlockMotor motor;
+  float target_rpm = 0.0f; // 目标转子转速，机构方向。
+  int32_t speed_rpm = 0; // 实测转子转速，机构方向。
+  float current_a = 0.0f; // 电调反馈电流，保留反馈字符号。
 };
 
-// 单轴的当前运行状态。
-enum class State : uint8_t
+struct CatchBlockJ4310
 {
-  Uninitialized, // 等待初始化
-  Idle,          // 空闲，等待使能
-  Enabling,      // 使能握手中
-  Active,        // 已使能，可执行动作
-  Fault,         // 故障已锁存
-  InitFailed     // 初始化失败
+  struct PosVel
+  {
+    float target_rad;
+    float speed_rad_s; // 位置速度模式的速度上限，输出轴侧。
+  };
+  constexpr CatchBlockJ4310(CatchBlockMotor settings, PosVel command)
+    : motor(settings), pos_vel(command)
+  {
+  }
+  CatchBlockMotor motor;
+  PosVel pos_vel;
+  float rad = 0.0f; // 实测俯仰角，机构方向。
+  bool set_zero = false; // 写 1 请求将当前位置标定为零点。
 };
 
-// 单轴锁存的故障原因。
-enum class Fault : uint8_t
+struct CatchBlockPairTargets
 {
-  None,                  // 无故障
-  FeedbackTimeout,       // 电机反馈超时
-  DeviceError,           // 设备反馈状态异常
-  EnableTimeout,         // 使能握手超时
-  UnexpectedDisable,     // 运行中设备意外失能
-  PitchRange,            // 俯仰实测角度越界
-  Overspeed,             // 实测转速超限
-  CommandTimeout,        // 控制输出更新超时
-  EnablePositionChanged  // 预置后、使能前位置改变
+  struct Position
+  {
+    float position = 0.0f; // 升降是绝对目标；开合是相对步进。
+    bool submit = false;
+  };
+  struct Speed
+  {
+    float target_rpm = 0.0f;
+    bool submit = false;
+  };
+  struct Pitch
+  {
+    CatchBlockJ4310::PosVel pos_vel{0.0f, 0.15f};
+    bool submit = false;
+  };
+
+  Position lift, clamp;
+  Speed feed;
+  Pitch pitch;
 };
 
-struct AdrcParameters
+struct CatchBlockPairEnable
 {
-  float wo_hz;          // 观测器带宽。
-  float wc_hz;          // 控制带宽。
-  float tracking_coeff;
-  float inertia_kg_m2;
-  float kt_nm_per_a;
-  float damping;
-  float planned_speed_rpm; // 规划转速，零表示沿用本轴转速上限。
+  // -1 空闲，0 提交失能，1 提交使能。
+  int8_t lift = -1;
+  int8_t clamp = -1;
+  int8_t feed = -1;
+  int8_t pitch = -1;
 };
 
-struct AdrcTuning
+struct CatchBlockDebug
 {
-  float current_limit_a; // 输出电流上限。
-  float speed_limit_rpm; // 指令转速上限，单位为转子 rpm。
-  float max_step_code; // 位置轴单次相对移动的转子编码增量上限。
-  float overspeed_trip_rpm; // 实测转子转速阈值，零表示使用 speed_limit_rpm。
-  AdrcParameters adrc;    // 按需展开，初次空载调试可沿用默认参数。
+  bool disable_all; // 为 1 时保持八轴失能。
+  CatchBlockPairTargets send_to_both;
+  CatchBlockPairEnable enable_both;
+  CatchBlockM2006 left_lift, right_lift, left_clamp, right_clamp;
+  CatchBlockFeed left_feed, right_feed;
+  CatchBlockJ4310 left_pitch, right_pitch;
 };
 
-struct PosVelTuning
+class CatchBlockDriver
 {
-  float velocity_command_limit_rad_s; // 运行速率上限，保持当前位置时也采用此限速。
-  float overspeed_trip_rad_s;         // 实测速度超过此值触发故障。
+public:
+  /** @brief 注册八轴 CAN 驱动。 @note 由应用在启动调度前调用。 */
+  void Init(volatile CatchBlockDebug &debug, float pitch_acceleration_rad_s2);
+  /** @brief 按 CAN ID 取控制器。 @note Start 中配置 C610 ID 1–6、J4310 ID 7–8。 */
+  MotorDJI &M2006Motor(uint8_t id) { return m2006_[id - 1].Motor(); }
+  ADRC &PitchAdrc(uint8_t id) { return j4310_[id - 7].Controller(); }
+  /** @brief 开始 C610 反馈观测。 @note Start 配置完成后调用。 */
+  void StartObservation();
+  /** @brief 交替更新左右俯仰。 @note 应用每 5 ms 调用一次。 */
+  void RunPitch(volatile CatchBlockDebug &debug);
+
+private:
+  class M2006
+  {
+  public:
+    struct Signals
+    {
+      Signals() = default;
+      Signals(volatile CatchBlockM2006 &axis, bool use_relative_position = false)
+        : settings(&axis.motor), target(&axis.position), current(&axis.current_a),
+          feedback(&axis.position_code), relative_position(use_relative_position)
+      {
+      }
+      Signals(volatile CatchBlockFeed &axis)
+        : settings(&axis.motor), target(&axis.target_rpm), current(&axis.current_a),
+          feedback(&axis.speed_rpm), mode(SpeedC)
+      {
+      }
+
+      volatile CatchBlockMotor *settings = nullptr;
+      volatile float *target = nullptr;
+      volatile float *current = nullptr;
+      volatile int32_t *feedback = nullptr;
+      MotorDJIMode mode = PosC;
+      bool relative_position = false;
+    };
+    struct PairTarget
+    {
+      const volatile float *value;
+      volatile bool *submit;
+    };
+
+    void Init(uint8_t id, Signals signals, const volatile bool &disable_all,
+              M2006 *right = nullptr, volatile int8_t *enable_both = nullptr,
+              PairTarget pair_target = {});
+    MotorDJI &Motor() { return motor_; }
+    void StartObservation() { resetting_adrc_ = false; }
+
+  private:
+    void ApplyPairCommands(bool disable_all);
+    static void Decode(void *context);
+    static int16_t Control(void *context);
+    MotorDJI motor_;
+    Signals signals_{};
+    const volatile bool *disable_all_ = nullptr;
+    M2006 *right_ = nullptr;
+    PairTarget pair_target_{};
+    volatile int8_t *enable_both_ = nullptr;
+    volatile bool resetting_adrc_ = true;
+  };
+
+  class J4310
+  {
+  public:
+    void Init(uint8_t id, float acceleration_rad_s2);
+    void Run(volatile CatchBlockJ4310 &debug, bool disable_all);
+    ADRC &Controller() { return adrc_; }
+  private:
+    bool Send(uint8_t *data) const;
+    MotorDM_Driver driver_;
+    ADRC adrc_{};
+    uint32_t last_send_ms_ = 0;
+    uint32_t last_speed_send_ms_ = 0;
+    float last_rad_s_ = 0.0f;
+    float acceleration_rad_s2_ = 0.0f;
+    bool enabled_ = false;
+    bool zero_settling_ = false;
+  };
+
+  M2006 m2006_[6];
+  J4310 j4310_[2];
+  bool right_pitch_slot_ = false;
 };
-
-struct PitchLimits
-{
-  float min_angle_rad; // 电机原始反馈坐标中的最小允许角度。
-  float max_angle_rad; // 电机原始反馈坐标中的最大允许角度。
-};
-
-// 各电机的安装方向，只允许 +1 或 -1。
-struct AxisDirections
-{
-  int32_t left_lift;
-  int32_t left_clamp;
-  int32_t left_feed;
-  int32_t right_lift;
-  int32_t right_clamp;
-  int32_t right_feed;
-  int32_t left_pitch;
-  int32_t right_pitch;
-};
-
-struct Tuning
-{
-  AdrcTuning lift;
-  AdrcTuning clamp;
-  AdrcTuning feed;
-  PosVelTuning pitch;
-  AxisDirections directions;
-  PitchLimits left_pitch_limits;
-  PitchLimits right_pitch_limits;
-};
-
-struct Target
-{
-  float position; // 按轴方向换算后的转子编码值或俯仰角度（rad）。
-  float velocity; // 按轴方向换算后的转子转速（rpm），或俯仰轴的正限速（rad/s）。
-};
-
-struct Feedback
-{
-  State state;
-  Fault fault;
-  bool configured;
-  bool fresh;
-  bool device_enabled; // C610 为软件输出使能，J4310 为设备反馈位。
-  uint32_t frames;
-  uint32_t age_ms;
-  int64_t position_code; // 方向换算后的转子累计编码值。
-  float speed_rpm;
-  float current_a; // 保留 C610 原始反馈电流的符号。
-  float angle_rad;
-  float velocity_rad_s;
-  float torque_nm;
-  uint8_t device_error;
-  Target commanded;
-};
-
-struct FeedbackSet
-{
-  Feedback left_lift;
-  Feedback left_clamp;
-  Feedback left_feed;
-  Feedback right_lift;
-  Feedback right_clamp;
-  Feedback right_feed;
-  Feedback left_pitch;
-  Feedback right_pitch;
-};
-
-// 左右同类轴共享候选参数，Apply 将其与所选轴的安装参数一并应用。
-extern volatile Tuning tuning;
-
-// 应用任务更新八轴状态，Watch 只读。
-extern FeedbackSet feedback;
-
-namespace Driver
-{
-/**
- * @brief 将已初始化的 CAN2 接入 Reactor70 的副 CAN。
- * @note 在应用启动时、首次注册电机前调用，保留已存在的副 CAN 映射。
- */
-void InitBuses();
-
-/**
- * @brief 执行指定轴的一条调试命令。
- * @note 由应用任务串行调用。相对位置取该轴最近一次有效反馈为基准。
- * @return Ok 表示已接受命令，设备使能状态另见反馈。
- */
-Result Execute(Axis axis, Command command, const Target &target);
-
-/**
- * @brief 刷新八轴反馈并维护使能和故障状态。
- * @note 每个应用周期在处理新命令前调用，已使能的俯仰轴在此发送位置和限速。
- */
-void Update();
-}
-}

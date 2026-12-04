@@ -1,47 +1,59 @@
 # 取块机构
 
-单块 DJI A 板通过 CAN1 控制左侧、CAN2 控制右侧，每路接三台 M2006/C610 和一台 J4310。当前版本用于空载逐轴调试。
+Reactor70 通过 CAN1 控制六台 M2006/C610 和两台 J4310。`catch_block` 定义八轴调试参数和应用入口，`catch_block_driver` 执行 CAN 收发和 ADRC 控制。
 
-## 工程接入
+| 组 | 左轴字段 / CAN ID / 默认方向 | 右轴字段 / CAN ID / 默认方向 |
+| --- | --- | --- |
+| 升降 | `left_lift` / 1 / −1 | `right_lift` / 4 / +1 |
+| 开合 | `left_clamp` / 2 / −1 | `right_clamp` / 5 / +1 |
+| 输送 | `left_feed` / 3 / −1 | `right_feed` / 6 / +1 |
+| 俯仰 | `left_pitch` / 7 / +1 | `right_pitch` / 8 / −1 |
 
-Keil 的 `Users` 组已包含本模块。`catch_block_test.cpp` 提供 `Start()` 和 `Update()`。启动时需在 `MainFrameCpp()` 中调用一次 `CatchBlock_Register()`，声明见 `catch_block_test.hpp`。
+左右以站在机器人后方、朝取块方向时为准。机构正方向为滑车上升、夹爪夹紧、向下输送、长臂向内。J4310 的反馈 ID 为 `0x17` 和 `0x18`。
 
-## CAN 接线
+## ADRC 参数
 
-| 功能 | Watch 轴号 左 / 右 | CAN1 左侧 | CAN2 右侧 |
-|---|---:|---|---|
-| 升降 · ADRC 位置 | 0 / 3 | C610 ID 1 | C610 ID 1 |
-| 开合 · ADRC 位置 | 1 / 4 | C610 ID 2 | C610 ID 2 |
-| 输送 · ADRC 速度 | 2 / 5 | C610 ID 3 | C610 ID 3 |
-| 俯仰 · 位置＋速度 | 6 / 7 | J4310 ID `0x07`，反馈 `0x17` | J4310 ID `0x08`，反馈 `0x18` |
+在 `CatchBlock::Start()` 中按电机名称和 CAN ID 修改该轴的配置，重新编译、下载后生效。每台电机的参数独立，ADRC 只在启动时配置。输送轴用 `ConfigADRC().AsSpeedC()…Apply()`，升降和开合用 `AsPosC()`。
 
-两路总线独立接线，各自主干两端接终端电阻。J4310 的设备 ID 须预先设好，初始化时写入位置＋速度模式和反馈 ID。上机前核对电机的 PMAX、VMAX、TMAX 与驱动库一致。右侧返回 `NoBus` 时检查 CAN2 初始化和副 CAN 映射。
+## Keil Watch
 
-## Keil Watch 调试
+展开 `CatchBlock::debug`。全部电机上电默认失能。
 
-- `CatchBlock::tuning` 填参数。左右同功能轴共用一组，各自在 `Idle` 时执行一次 `Apply`。运行中的轴沿用上次生效的值。
-- `CatchBlock::debug` 发命令。填写 `axis`、`command` 和所需的 `target`，最后把 `submit` 加一。等 `processed == submit` 后查看 `result`。
-- `CatchBlock::feedback` 查看各轴的状态、故障和实测值。首次空载调试先 `Init`，填参数后 `Apply`。确认 `configured` 和 `fresh` 后执行 `Enable`，等状态变为 `Active` 再发运动命令。
+- **全部失能**：程序保持运行时，将 `disable_all` 写为 `1`，八轴保持失能，单轴使能标志清零，成组使能请求回到 `-1`。将 `disable_all` 写回 `0` 后，需要重新提交使能。J4310 按各自的 CAN 时隙发送失能帧。
 
-| 参数组 | 首次调试要填的字段 |
-|---|---|
-| `lift`、`clamp` | `current_limit_a`（大于 0 且不超过 10 A）、`speed_limit_rpm`、`max_step_code` |
-| `feed` | `current_limit_a`、`speed_limit_rpm` |
-| `pitch` | `velocity_command_limit_rad_s`、`overspeed_trip_rad_s`。运行限速须为正，且不超过超速阈值 |
-| `left_pitch_limits`、`right_pitch_limits` | 分别填写电机原始坐标下的 `min_angle_rad`、`max_angle_rad` |
+- **单轴使能**：各轴的 `motor.enable_flag` 填 `1` 使能、`0` 失能。
+- **方向**：各轴的 `motor.direction` 填 `+1` 或 `-1`。该符号作用于目标值和位置或转速反馈。
+- **M2006 升降**：写 `position` 设置上电零点起算的绝对目标，读 `position_code` 查看实测位置。单位是转子编码值，每圈 8192 code。
+- **M2006 开合**：直接把有符号的步进填入 `position`。例如填 `256` 夹紧一步，填 `-256` 张开一步。固件从该轴实测位置计算目标并将 `position` 清零，位置环继续跟踪刚提交的目标。`position_code` 用于观察反馈，Keil 的十六进制显示不影响十进制输入。
+- **M2006 输送**：写 `left_feed.target_rpm` 和 `right_feed.target_rpm` 设置转子目标转速，读各轴的 `speed_rpm` 查看实测转速。两者单位均为减速前的 rpm，符号按机构方向。默认轨迹转速和 `SetSpd()` 的目标上限均为 10000 rpm。
+- **M2006 电流**：`current_a` 来自 C610 电调反馈，保留反馈字的符号。
+- **J4310**：写 `pos_vel.target_rad` 和 `pos_vel.speed_rad_s` 设置目标角和速度上限，读 `rad` 查看实测俯仰角。J4310 的位置速度帧无电流指令，普通 CAN 反馈也无电流字段。
 
-三个 M2006 组各有一个 `adrc`，核心字段为 `wo_hz`、`wc_hz`、`inertia_kg_m2`、`kt_nm_per_a`、`damping`。在 `directions` 下逐轴设方向（`+1` 沿用电机方向，`-1` 反向）。
+### 标定 J4310 零点
 
-| 命令值 | 命令 | 用法 |
-|---:|---|---|
-| 1 | `Init` | 初始化选中的轴 |
-| 2 | `Apply` | 在 `Idle` 时应用参数 |
-| 3 | `Enable` | 按当前编码器位置或零速启动 |
-| 4 | `MoveRelative` | 升降、开合填 `target.position`（转子编码增量，8192 code/圈）。俯仰填相对角度（rad）和正限速（rad/s） |
-| 5 | `RunSpeed` | 输送填 `target.velocity`（带符号的转子 rpm） |
-| 6 | `MoveAbsolute` | 俯仰填 `target.position`（rad）和 `target.velocity`（正限速，rad/s） |
-| 7 | `Stop` | 位置轴保持当前位置，输送降到零速 |
-| 8 | `Disable` | 撤销目标并请求失能 |
-| 9 | `AckFault` | 排除故障、恢复反馈后确认。J4310 须先报告已失能且无设备故障 |
+支撑好机构并让对应俯仰轴失能，保持程序运行。把输出轴摆到机械基准，确认 `rad` 随轴转动更新，再将 `left_pitch.set_zero` 或 `right_pitch.set_zero` 写为 `1`。固件收到后清除请求，驱动器反馈失能且 CAN 邮箱可用时发送一次设零帧，并等待至少 30 ms 再给该轴发指令。标志清零表示请求已处理，设零结果看同一位置的 `rad` 是否接近零。
 
-两类电机均有 50 ms 软件超时保护。故障恢复后须重新 `Enable` 并提交目标。上机先空载核对方向、J4310 使能前的当前位置和零速预置，以及两路 CAN 的利用率和设备失联保护。
+设零后目标角按新的零点解释。确认读数后，如需使能时回到该基准，将对应轴的 `pos_vel.target_rad` 设为 `0`，需要作为上电默认值时在 `catch_block.cpp` 的调试变量初始化处修改。设零入口只调用 `SetZeroPosi()`，掉电后读数需实机确认。
+
+### 同时给左右两轴设置目标
+
+展开 `CatchBlock::debug.send_to_both`。先填该组的目标字段，最后将同组的 `submit` 写成 `1`。固件一次更新左右两个目标，然后将 `submit` 清零。
+
+| 双轴组 | 目标字段 |
+| --- | --- |
+| 左右升降 | `send_to_both.lift.position`，单位转子 code，绝对位置 |
+| 左右开合 | `send_to_both.clamp.position`，单位转子 code，带符号的相对步进 |
+| 左右输送 | `send_to_both.feed.target_rpm`，单位转子 rpm |
+| 左右俯仰 | `send_to_both.pitch.pos_vel.target_rad` 和 `pos_vel.speed_rad_s` |
+
+例如，写 `send_to_both.clamp.position = 256`，再写 `send_to_both.clamp.submit = 1`，已使能的左右轴分别从各自的实测位置夹紧一步。再次提交同一目标只需重新写 `submit = 1`。双轴使能通过下方的 `enable_both` 提交。升降试动前先对齐机械基准并支撑机构。
+
+### 同时使能或失能
+
+在 `CatchBlock::debug.enable_both` 下选择 `lift`、`clamp`、`feed` 或 `pitch`。写 `1` 使能两轴，写 `0` 失能两轴。执行后该指令回到 `-1`，实际请求状态可在两台各自的 `motor.enable_flag` 查看。逐轴调试仍直接写该轴的 `motor.enable_flag`。
+
+左右俯仰收到同一次目标提交，CAN 帧按时隙相隔 5 ms。升降、开合和俯仰的内部轨迹规划速度上限初值为 1000 rpm。默认观测器带宽为 42 Hz，控制器带宽为 9.6 Hz。
+
+J4310 每轴以 10 ms 更新 ESO。当前库使用显式欧拉法，42 Hz 下离散观测器不稳定，实机调试时保持俯仰失能。
+
+后续新增控制逻辑前，先说明逻辑内容和用途，征得许可后再实现。
