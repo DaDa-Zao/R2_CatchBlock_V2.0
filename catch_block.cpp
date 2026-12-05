@@ -21,40 +21,30 @@ void CatchBlock::Start()
       1.25f, // 巡航速度上限，单位 rad/s。
       0.30f, // 开始减速的剩余角度，单位 rad。
   };
-  constexpr CatchBlockDriver::LiftSyncSettings lift_sync{
-      499827.0f,  // 左轴最高工作点，0x0007A073。
-      499643.0f,  // 右轴最高工作点，0x00079FBB。
-      1000000.0f,  // 较长行程的巡航速度上限，单位 code/s。
-      1650000.0f, // 公共轨迹的加减速度，单位 code/s²。
-      20000.0f,   // 较慢轴落后到此值时开始降速，单位 code。
-      50000.0f,   // 较慢轴落后到此值时速度目标降为零，单位 code。
-      500.0f,     // 单轴到位位置误差，单位 code。
-      30.0f,      // 到位时的转子转速上限，单位 rpm。
-  };
-  // 单轴实测约 3331 code/mm。左右先用相同的回零初值，分别保留调参入口。
+  // 单轴实测约 3331 code/mm。左右开合轴使用相同的回零参数。
   constexpr CatchBlockDriver::ClampHomingSettings left_clamp_homing{
       20,       // 慢速起步拍数，约 100 ms。
-      8,        // 起步步长，单位为转子 code/拍。
-      2400,     // 正常探测步长，单位为转子 code/拍。
-      1000.0f,  // ESO 扰动阈值，单位为 rad/s²，待实机确认。
+      24,       // 起步步长，单位为转子 code/拍。
+      1000,      // 正常探测步长，单位为转子 code/拍。
+      3800.0f,  // ESO 扰动阈值，单位为 rad/s²，待实机确认。
       8,        // 连续超阈值的确认拍数，约 40 ms。
   };
   constexpr CatchBlockDriver::ClampHomingSettings right_clamp_homing{
       20,
-      8,
-      2400,
-      1000.0f,
+      24,
+      1000,
+      3800.0f,
       8,
   };
-  driver_.Init(debug, pitch_speed, lift_sync, left_clamp_homing, right_clamp_homing);
+  driver_.Init(debug, pitch_speed, left_clamp_homing, right_clamp_homing);
 
   // 左升降，C610 ID 1。重力前馈电流以向上为正。
   static constexpr float left_lift_gravity_a = 1.6f;
   driver_.M2006Motor(1).ConfigADRC()
       .AsPosC()
       .ADRC_Womega(42.0f, 9.6f)
-      .ADRC_Physic(5.0e-5f, 0.18f, 0.0868f)
-      .ADRC_Limit(3.5f)
+      .ADRC_Physic(6.0e-5f, 0.18f, 0.0868f)
+      .ADRC_Limit(4.0f)
       .ADRC_MaxPlannedVel(6000.0f)
       .ADRC_SOTF(0.3f)
       .Feedforward([](const FeedforwardInfo &)
@@ -68,8 +58,8 @@ void CatchBlock::Start()
   driver_.M2006Motor(4).ConfigADRC()
       .AsPosC()
       .ADRC_Womega(42.0f, 9.6f)
-      .ADRC_Physic(5.0e-5f, 0.18f, 0.0868f)
-      .ADRC_Limit(3.5f)
+      .ADRC_Physic(6.0e-5f, 0.18f, 0.0868f)
+      .ADRC_Limit(4.0f)
       .ADRC_MaxPlannedVel(6000.0f)
       .ADRC_SOTF(0.3f)
       .Feedforward([](const FeedforwardInfo &)

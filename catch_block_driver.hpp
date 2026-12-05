@@ -49,12 +49,12 @@ struct CatchBlockPairTargets
 {
   struct Position
   {
-    float position = 0.0f; // 开合相对步进，单位为转子 code。
+    float position = 0.0f; // 单位为转子 code。
   };
-  struct Lift
+  struct Clamp
   {
-    float position = 0.0f; // 双轴普通绝对目标，单位为转子 code。
-    bool sync_to_top = false; // 写 1 请求同步上升至各自最高工作点。
+    float position = 0.0f; // 相对步进，单位为转子 code。
+    bool set_zero = false; // 写 1 请求左右开合轴重新回零。
   };
   struct Speed
   {
@@ -66,8 +66,8 @@ struct CatchBlockPairTargets
     CatchBlockJ4310::PosVel pos_vel;
   };
 
-  Lift lift;
-  Position clamp;
+  Position lift; // 绝对位置。
+  Clamp clamp;
   Speed feed;
   Pitch pitch;
 };
@@ -102,18 +102,6 @@ public:
     float brake_start_rad;
   };
 
-  struct LiftSyncSettings
-  {
-    float left_top_code;
-    float right_top_code;
-    float max_speed_code_s;
-    float acceleration_code_s2;
-    float lag_slowdown_code;
-    float lag_stop_code;
-    float arrival_tolerance_code;
-    float arrival_speed_rpm;
-  };
-
   struct ClampHomingSettings
   {
     uint32_t startup_ticks; // 慢速起步和禁止判限位的拍数。
@@ -125,7 +113,7 @@ public:
 
   /** @brief 注册八轴 CAN 驱动。 @note 由应用在启动调度前调用。 */
   void Init(volatile CatchBlockDebug &debug, const PitchSpeedSettings &pitch_speed,
-            const LiftSyncSettings &lift_sync, const ClampHomingSettings &left_clamp_homing,
+            const ClampHomingSettings &left_clamp_homing,
             const ClampHomingSettings &right_clamp_homing);
   /** @brief 按 CAN ID 取 M2006 控制器。 @note C610 ID 范围为 1–6。 */
   MotorDJI &M2006Motor(uint8_t id) { return m2006_[id - 1].Motor(); }
@@ -135,41 +123,6 @@ public:
   void RunPitch(volatile CatchBlockDebug &debug);
 
 private:
-  class LiftSync
-  {
-  public:
-    struct AxisFeedback
-    {
-      float position_code;
-      int16_t rotor_speed_rpm;
-      volatile float &target;
-    };
-
-    /** @brief 绑定同步命令和参数。 @note 在 C610 控制任务启动前调用。 */
-    void Init(volatile CatchBlockPairTargets::Lift &command, const LiftSyncSettings &settings);
-    bool HasWork() const { return active_ || command_->sync_to_top; }
-    void Cancel();
-    /** @brief 按两轴反馈推进同步目标。 @note 每个 C610 控制周期只调用一次。 */
-    void Update(const AxisFeedback &left, const AxisFeedback &right, bool both_ready);
-
-  private:
-    struct Stroke
-    {
-      float start_code = 0.0f;
-      float travel_code = 0.0f;
-
-      float Progress(float position_code, float arrival_tolerance_code) const;
-    };
-
-    volatile CatchBlockPairTargets::Lift *command_ = nullptr;
-    LiftSyncSettings settings_{};
-    Stroke left_, right_;
-    float travel_code_ = 0.0f;
-    float progress_code_ = 0.0f;
-    float speed_code_s_ = 0.0f;
-    bool active_ = false;
-  };
-
   class M2006
   {
   public:
@@ -194,37 +147,36 @@ private:
       MotorDJIMode mode = PosC;
       bool relative_position = false;
     };
-    struct PairTarget
-    {
-      const volatile float *value;
-      LiftSync *lift_sync;
-    };
 
     void Init(uint8_t id, Signals signals, const volatile bool &disable_all,
               M2006 *right = nullptr, volatile int8_t *enable_both = nullptr,
-              PairTarget pair_target = {});
-    /** @brief 设置该开合轴的回零标定值。 @note 在启动 C610 控制任务前调用。 */
-    void ConfigureClampHoming(const ClampHomingSettings &settings);
+              const volatile float *pair_target = nullptr);
+    /** @brief 设置开合轴回零参数。 @note 启动 C610 控制任务前绑定双轴调零标志到左轴。 */
+    void ConfigureClampHoming(const ClampHomingSettings &settings,
+                              volatile bool *pair_set_zero = nullptr);
     MotorDJI &Motor() { return motor_; }
     void StartObservation() { resetting_adrc_ = false; }
 
   private:
     void ApplyPairCommands(bool disable_all);
-    /** @brief 用 ADRC 扰动观测寻找全开原点。 @note 首次使能后每 5 ms 调用一次。 */
+    /** @brief 请求从实测位置重新回零。 @note 在控制任务中调用，清除待执行的开合步进。 */
+    void RequestClampHoming();
+    /** @brief 用 ADRC 扰动观测寻找全开原点。 @note 回零期间每 5 ms 调用一次。 */
     void GetClampOrigin();
-    LiftSync::AxisFeedback ReadLiftFeedback();
     static void Decode(void *context);
     static int16_t Control(void *context);
     MotorDJI motor_;
     Signals signals_{};
     const volatile bool *disable_all_ = nullptr;
     M2006 *right_ = nullptr;
-    PairTarget pair_target_{};
+    const volatile float *pair_target_ = nullptr;
     float last_pair_target_ = 0.0f;
     volatile int8_t *enable_both_ = nullptr;
     volatile bool resetting_adrc_ = true;
     ClampHomingSettings clamp_homing_settings_{};
     bool clamp_homing_configured_ = false;
+    volatile bool *clamp_pair_set_zero_ = nullptr;
+    bool clamp_restart_requested_ = false;
     uint32_t clamp_probe_ticks_ = 0; // 本次回零函数已执行的总拍数。
     int32_t clamp_probe_code_ = 0; // 机构方向，负值向全开端移动。
     uint32_t clamp_probe_count_ = 0; // z3 连续超阈值的拍数。
@@ -251,7 +203,6 @@ private:
 
   M2006 m2006_[6];
   J4310 j4310_[2];
-  LiftSync lift_sync_;
   CatchBlockJ4310::PosVel last_pitch_group_target_{};
   bool right_pitch_slot_ = false;
 };
