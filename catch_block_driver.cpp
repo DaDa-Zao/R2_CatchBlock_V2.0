@@ -119,15 +119,14 @@ int16_t CatchBlockDriver::M2006::Control(void *context)
   return motor.Control();
 }
 
-/** @brief 将同向 ADRC 输出换算为俯仰速度。 @note 结果受速度上限约束。 */
-static float CalcPitchTargetSpeed(float effort,
-                                  float position_error_rad,
-                                  float speed_limit_rad_s,
-                                  float speed_gain)
+/** @brief 按剩余角度规划俯仰速度上限。 @note 达妙驱动器闭环跟踪目标角。 */
+static float CalcPitchTargetSpeed(
+    float position_error_rad, float speed_limit_rad_s,
+    const CatchBlockDriver::PitchSpeedSettings &pitch_speed)
 {
-  const float effort_toward_target =
-      effort * copysignf(1.0f, position_error_rad);
-  const float target_rad_s = speed_gain * fmaxf(0.0f, effort_toward_target);
+  const float remaining_angle_rad = fabsf(position_error_rad);
+  const float brake_ratio = fminf(1.0f, remaining_angle_rad / pitch_speed.brake_start_rad);
+  const float target_rad_s = pitch_speed.cruise_rad_s * sqrtf(brake_ratio);
 
   return fminf(speed_limit_rad_s, target_rad_s);
 }
@@ -144,10 +143,9 @@ static float RampUpSpeed(float target_rad_s,
   return fminf(target_rad_s, last_rad_s + max_increase_rad_s);
 }
 
-void CatchBlockDriver::J4310::Init(uint8_t id, float acceleration_rad_s2, float speed_gain)
+void CatchBlockDriver::J4310::Init(uint8_t id, const PitchSpeedSettings &pitch_speed)
 {
-  acceleration_rad_s2_ = acceleration_rad_s2;
-  speed_gain_ = speed_gain;
+  pitch_speed_ = pitch_speed;
   driver_.DriverInit(Hardware::hcan_main, id, 0x10u + id, POSANDVEL, DM_J4310);
 }
 
@@ -168,7 +166,7 @@ bool CatchBlockDriver::J4310::Send(uint8_t *data) const
   return sent;
 }
 
-/** @brief 计算俯仰 ADRC 并发送位置速度指令。 @note 每轴时隙间隔 10 ms。 */
+/** @brief 规划俯仰速度并发送位置速度指令。 @note 每轴时隙间隔 10 ms。 */
 void CatchBlockDriver::J4310::Run(volatile CatchBlockJ4310 &debug, bool disable_all)
 {
   const auto feedback = ReadFeedback(driver_.measure);
@@ -215,10 +213,6 @@ void CatchBlockDriver::J4310::Run(volatile CatchBlockJ4310 &debug, bool disable_
       {
         last_rad_s_ = 0.0f;
         last_speed_send_ms_ = now;
-        // 使能时对齐 ADRC，下一时隙开始下发位置和速度。
-        adrc_.Reset(angle, feedback.vel_rad);
-        adrc_.Observe(0.0f, angle);
-        adrc_.CalcPos(angle, angle);
       }
     }
     return;
@@ -226,12 +220,10 @@ void CatchBlockDriver::J4310::Run(volatile CatchBlockJ4310 &debug, bool disable_
   if (enable)
   {
     const float target = direction * debug.pos_vel.target_rad;
-    adrc_.Observe(0.0f, angle); // 位置速度帧没有已知电流指令。
-    const float effort = adrc_.CalcPos(target, angle);
     const float target_rad_s = CalcPitchTargetSpeed(
-        effort, target - angle, debug.pos_vel.speed_rad_s, speed_gain_);
-    const float speed_rad_s = RampUpSpeed(target_rad_s, last_rad_s_,
-                                         now - last_speed_send_ms_, acceleration_rad_s2_);
+        target - angle, debug.pos_vel.speed_rad_s, pitch_speed_);
+    const float speed_rad_s = RampUpSpeed(
+        target_rad_s, last_rad_s_, now - last_speed_send_ms_, pitch_speed_.acceleration_rad_s2);
     float frame[] = {target, speed_rad_s};
     if (Send(reinterpret_cast<uint8_t *>(frame)))
     {
@@ -241,8 +233,7 @@ void CatchBlockDriver::J4310::Run(volatile CatchBlockJ4310 &debug, bool disable_
   }
 }
 
-void CatchBlockDriver::Init(volatile CatchBlockDebug &debug, float pitch_acceleration_rad_s2,
-                            float pitch_speed_gain)
+void CatchBlockDriver::Init(volatile CatchBlockDebug &debug, const PitchSpeedSettings &pitch_speed)
 {
   auto &targets = debug.send_to_both;
   m2006_[0].Init(1, debug.left_lift, debug.disable_all, &m2006_[3],
@@ -257,8 +248,8 @@ void CatchBlockDriver::Init(volatile CatchBlockDebug &debug, float pitch_acceler
                 &debug.enable_both.feed, {&targets.feed.target_rpm, &targets.feed.submit});
   m2006_[5].Init(6, debug.right_feed, debug.disable_all);
 
-  j4310_[0].Init(7, pitch_acceleration_rad_s2, pitch_speed_gain);
-  j4310_[1].Init(8, pitch_acceleration_rad_s2, pitch_speed_gain);
+  j4310_[0].Init(7, pitch_speed);
+  j4310_[1].Init(8, pitch_speed);
 }
 
 void CatchBlockDriver::StartObservation()

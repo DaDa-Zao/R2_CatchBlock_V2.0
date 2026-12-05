@@ -15,28 +15,41 @@ volatile CatchBlockDebug CatchBlock::debug{
 
 void CatchBlock::Start()
 {
-  constexpr float pitch_acceleration_rad_s2 = 3.0f;
-  constexpr float pitch_speed_gain = 8.0f; // 单位 (rad/s)/A。
-  driver_.Init(debug, pitch_acceleration_rad_s2, pitch_speed_gain);
+  constexpr CatchBlockDriver::PitchSpeedSettings pitch_speed{
+      3.0f,  // 上升斜率，单位 rad/s²。
+      1.25f, // 巡航速度上限，单位 rad/s。
+      0.30f, // 开始减速的剩余角度，单位 rad。
+  };
+  driver_.Init(debug, pitch_speed);
 
-  // 左升降，C610 ID 1。
+  // 左升降，C610 ID 1。重力前馈电流以向上为正。
+  static constexpr float left_lift_gravity_a = 1.6f;
   driver_.M2006Motor(1).ConfigADRC()
       .AsPosC()
       .ADRC_Womega(42.0f, 9.6f)
-      .ADRC_Physic(3.75e-5f, 0.18f, 0.0868f)
+      .ADRC_Physic(8.0e-5f, 0.18f, 0.0868f)
       .ADRC_Limit(3.0f)
       .ADRC_MaxPlannedVel(6000.0f)
-      .ADRC_SOTF(0.75f)
+      .ADRC_SOTF(0.3f)
+      .Feedforward([](const FeedforwardInfo &)
+      {
+        return CatchBlock::debug.left_lift.motor.direction * left_lift_gravity_a;
+      })
       .Apply();
 
-  // 右升降，C610 ID 4。
+  // 右升降，C610 ID 4。重力前馈电流以向上为正。
+  static constexpr float right_lift_gravity_a = 1.0f;
   driver_.M2006Motor(4).ConfigADRC()
       .AsPosC()
       .ADRC_Womega(42.0f, 9.6f)
-      .ADRC_Physic(5.0e-8f, 0.18f, 0.0868f)
+      .ADRC_Physic(8.0e-5f, 0.18f, 0.0868f)
       .ADRC_Limit(3.0f)
-      .ADRC_MaxPlannedVel(6000.0f)
-      .ADRC_SOTF(0.85f)
+      .ADRC_MaxPlannedVel(3500.0f)
+      .ADRC_SOTF(0.3f)
+      .Feedforward([](const FeedforwardInfo &)
+      {
+        return CatchBlock::debug.right_lift.motor.direction * right_lift_gravity_a;
+      })
       .Apply();
 
   // 左开合，C610 ID 2。
@@ -81,15 +94,6 @@ void CatchBlock::Start()
       .ADRC_SOTF(0.3f)
       .Apply();
 
-  // 左俯仰，J4310 ID 7。Init 参数依次为阶次、wo、wc、J、B、Kt、dt、输出电流尺度、规划转速。
-  auto &left_pitch = driver_.PitchAdrc(7);
-  left_pitch.SetSotfCoeff(0.1f);
-  left_pitch.Init(ADRC::Thr_Ord, 42.0f, 9.6f, 2.0e-5f, 8.0e-5f, 0.899f, 0.005f, 2.5f, 2000.0f);
-
-  // 右俯仰，J4310 ID 8。
-  auto &right_pitch = driver_.PitchAdrc(8);
-  right_pitch.SetSotfCoeff(0.1f);
-  right_pitch.Init(ADRC::Thr_Ord, 42.0f, 9.6f, 2.0e-5f, 8.0e-5f, 0.899f, 0.005f, 2.5f, 2000.0f);
   driver_.StartObservation();
 }
 

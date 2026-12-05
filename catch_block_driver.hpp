@@ -1,6 +1,5 @@
 #pragma once
 
-#include "adrc.hpp"
 #include "motor_dji.hpp"
 #include "motor_dm_driver.hpp"
 
@@ -92,12 +91,17 @@ struct CatchBlockDebug
 class CatchBlockDriver
 {
 public:
+  struct PitchSpeedSettings
+  {
+    float acceleration_rad_s2;
+    float cruise_rad_s;
+    float brake_start_rad;
+  };
+
   /** @brief 注册八轴 CAN 驱动。 @note 由应用在启动调度前调用。 */
-  void Init(volatile CatchBlockDebug &debug, float pitch_acceleration_rad_s2,
-            float pitch_speed_gain);
-  /** @brief 按 CAN ID 取控制器。 @note Start 中配置 C610 ID 1–6、J4310 ID 7–8。 */
+  void Init(volatile CatchBlockDebug &debug, const PitchSpeedSettings &pitch_speed);
+  /** @brief 按 CAN ID 取 M2006 控制器。 @note C610 ID 范围为 1–6。 */
   MotorDJI &M2006Motor(uint8_t id) { return m2006_[id - 1].Motor(); }
-  ADRC &PitchAdrc(uint8_t id) { return j4310_[id - 7].Controller(); }
   /** @brief 开始 C610 反馈观测。 @note Start 配置完成后调用。 */
   void StartObservation();
   /** @brief 交替更新左右俯仰。 @note 应用每 5 ms 调用一次。 */
@@ -156,18 +160,15 @@ private:
   class J4310
   {
   public:
-    void Init(uint8_t id, float acceleration_rad_s2, float speed_gain);
+    void Init(uint8_t id, const PitchSpeedSettings &pitch_speed);
     void Run(volatile CatchBlockJ4310 &debug, bool disable_all);
-    ADRC &Controller() { return adrc_; }
   private:
     bool Send(uint8_t *data) const;
     MotorDM_Driver driver_;
-    ADRC adrc_{};
     uint32_t last_send_ms_ = 0;
     uint32_t last_speed_send_ms_ = 0;
     float last_rad_s_ = 0.0f;
-    float acceleration_rad_s2_ = 0.0f;
-    float speed_gain_ = 0.0f;
+    PitchSpeedSettings pitch_speed_{};
     bool enabled_ = false;
     bool zero_settling_ = false;
   };

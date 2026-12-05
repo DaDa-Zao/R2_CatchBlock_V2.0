@@ -1,6 +1,6 @@
 # 取块机构
 
-Reactor70 通过 CAN1 控制六台 M2006/C610 和两台 J4310。`catch_block` 定义八轴调试参数和应用入口，`catch_block_driver` 执行 CAN 收发和 ADRC 控制。
+Reactor70 通过 CAN1 控制六台 M2006/C610 和两台 J4310。`catch_block` 定义八轴调试参数和应用入口，`catch_block_driver` 执行 CAN 收发、M2006 ADRC 控制和 J4310 俯仰速度规划。
 
 | 组 | 左轴字段 / CAN ID / 默认方向 | 右轴字段 / CAN ID / 默认方向 |
 | --- | --- | --- |
@@ -11,9 +11,15 @@ Reactor70 通过 CAN1 控制六台 M2006/C610 和两台 J4310。`catch_block` �
 
 左右以站在机器人后方、朝取块方向时为准。机构正方向为滑车上升、夹爪夹紧、向下输送、长臂向内。J4310 的反馈 ID 为 `0x17` 和 `0x18`。
 
-## ADRC 参数
+## M2006 ADRC 参数
 
 在 `CatchBlock::Start()` 中按电机名称和 CAN ID 修改该轴的配置，重新编译、下载后生效。每台电机的参数独立，ADRC 只在启动时配置。输送轴用 `ConfigADRC().AsSpeedC()…Apply()`，升降和开合用 `AsPosC()`。
+
+左、右升降轴分别用 `left_lift_gravity_a` 和 `right_lift_gravity_a` 配置向上的重力前馈电流，单位为 A。左轴试调值为 `1.8f`。右轴上升和下降的实测平均电流约为 +2.75 A 和 +1.00 A，试用 `1.8f` 后使能时出现抖动，当前回到 `0.0f`。前馈按各轴的 `direction` 换算电机电流符号，与 ADRC 输出合计后受该轴总电流限幅。
+
+## J4310 俯仰速度规划
+
+达妙驱动器在位置速度模式下闭环跟踪目标角。在 `CatchBlock::Start()` 中设置起步斜率、巡航速度和开始减速的剩余角度，初值分别为 `3 rad/s²`、`0.90 rad/s` 和 `0.30 rad`。进入减速区后，速度上限按剩余角度的平方根下降。Watch 中的 `speed_rad_s` 对规划结果封顶。每轴每 10 ms 更新一次，左右 CAN 发送时隙相隔 5 ms。
 
 ## Keil Watch
 
@@ -51,9 +57,5 @@ Reactor70 通过 CAN1 控制六台 M2006/C610 和两台 J4310。`catch_block` �
 ### 同时使能或失能
 
 在 `CatchBlock::debug.enable_both` 下选择 `lift`、`clamp`、`feed` 或 `pitch`。写 `1` 使能两轴，写 `0` 失能两轴。执行后该指令回到 `-1`，实际请求状态可在两台各自的 `motor.enable_flag` 查看。逐轴调试仍直接写该轴的 `motor.enable_flag`。
-
-左右俯仰收到同一次目标提交，CAN 帧按时隙相隔 5 ms。升降、开合和俯仰的内部轨迹规划速度上限初值为 1000 rpm。默认观测器带宽为 42 Hz，控制器带宽为 9.6 Hz。
-
-J4310 每轴以 10 ms 更新 ESO。当前库使用显式欧拉法，42 Hz 下离散观测器不稳定，实机调试时保持俯仰失能。
 
 后续新增控制逻辑前，先说明逻辑内容和用途，征得许可后再实现。
