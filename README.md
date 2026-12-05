@@ -25,6 +25,7 @@ Reactor70 通过 CAN1 控制六台 M2006/C610 和两台 J4310。`catch_block` �
 
 展开 `CatchBlock::debug`。全部电机上电默认失能。
 
+- **全部使能**：将 `disable_all` 写为 `0`，再将它上方的 `enable_all` 写为 `1`。八轴各自按当前目标运行，`enable_all` 随即清零。`disable_all` 为 `1` 时优先保持全部失能。
 - **全部失能**：程序保持运行时，将 `disable_all` 写为 `1`，八轴保持失能，单轴使能标志清零，成组使能请求回到 `-1`。将 `disable_all` 写回 `0` 后，需要重新提交使能。J4310 按各自的 CAN 时隙发送失能帧。
 
 - **单轴使能**：各轴的 `motor.enable_flag` 填 `1` 使能、`0` 失能。
@@ -43,7 +44,7 @@ Reactor70 通过 CAN1 控制六台 M2006/C610 和两台 J4310。`catch_block` �
 
 ### 同时给左右两轴设置目标
 
-展开 `CatchBlock::debug.send_to_both`。先填该组的目标字段，最后将同组的 `submit` 写成 `1`。固件一次更新左右两个目标，然后将 `submit` 清零。
+展开 `CatchBlock::debug.send_to_both`，改写该组的位置或速度字段即可下发。组字段保留最后填写的数值，只有数值变化时才更新两侧目标。写入不同于上一个值的 `0` 也会下发。
 
 | 双轴组 | 目标字段 |
 | --- | --- |
@@ -52,7 +53,17 @@ Reactor70 通过 CAN1 控制六台 M2006/C610 和两台 J4310。`catch_block` �
 | 左右输送 | `send_to_both.feed.target_rpm`，单位转子 rpm |
 | 左右俯仰 | `send_to_both.pitch.pos_vel.target_rad` 和 `pos_vel.speed_rad_s` |
 
-例如，写 `send_to_both.clamp.position = 256`，再写 `send_to_both.clamp.submit = 1`，已使能的左右轴分别从各自的实测位置夹紧一步。再次提交同一目标只需重新写 `submit = 1`。双轴使能通过下方的 `enable_both` 提交。升降试动前先对齐机械基准并支撑机构。
+俯仰组的角度和速度分别下发。只改 `target_rad` 时使用各轴已有的速度上限。需要同时设置速度时，可以先填 `speed_rad_s` 再填角度。
+
+例如，写 `send_to_both.clamp.position = 256`，已使能的左右轴分别从各自的实测位置夹紧一步。如果还要再夹紧 `256`，先写 `0`，再写 `256`。开合步进填 `0` 不会发起移动。双轴使能通过下方的 `enable_both` 提交。升降试动前先对齐机械基准并支撑机构。
+
+### 左右升降同步到顶
+
+按标定最高点时使用的机械基准上电。先用 `enable_both.lift = 1` 使能两轴，待两轴在各自起点稳定后，写 `send_to_both.lift.sync_to_top = 1`。该请求自动清零，可通过两轴的 `position_code` 观察实际行程。
+
+左右最高工作点分别为 `499827` 和 `499643` 转子 code，在 `CatchBlock::Start()` 的 `lift_sync` 中配置。两侧从当前位置同拍起步，较慢轴落后时公共速度逐步下降，追上后逐步恢复。到顶前公共轨迹减速，两侧到位后位置环继续保持各自的最高点。
+
+同步中让一侧失能会取消同步，仍使能的一侧改为保持取消时的位置。`disable_all` 仍可失能全部电机。写 `send_to_both.lift.position` 会切换到普通双轴目标。
 
 ### 同时使能或失能
 
