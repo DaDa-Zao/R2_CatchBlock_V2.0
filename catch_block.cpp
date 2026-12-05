@@ -36,14 +36,29 @@ void CatchBlock::Start()
       3800.0f,
       8,
   };
-  driver_.Init(debug, pitch_speed, left_clamp_homing, right_clamp_homing);
+  // 从全开到接触物块实测约 20 mm，软件探测范围保留位置余量。
+  constexpr float clamp_code_per_mm = 3331.0f;
+  constexpr CatchBlockDriver::ClampGripSettings left_clamp_grip{
+      12,                         // 慢速起步约 60 ms。
+      60,                         // 起步步长，转子 code/拍。
+      600,                        // 正常步长，目标约 36 mm/s。
+      4500.0f,                    // 夹紧 z3 阈值，rad/s²，实机试调初值。
+      10,                         // 连续确认约 50 ms。
+      10.0f * clamp_code_per_mm,   // 接触位置下限。
+      35.0f * clamp_code_per_mm,   // 自动闭合行程上限。
+      1600,                       // 闭合探测超时，ms。
+      2.5f,                       // 保夹电流，A，实机试调初值。
+  };
+  constexpr auto right_clamp_grip = left_clamp_grip;
+  driver_.Init(debug, pitch_speed, left_clamp_homing, right_clamp_homing,
+               left_clamp_grip, right_clamp_grip);
 
   // 左升降，C610 ID 1。重力前馈电流以向上为正。
   static constexpr float left_lift_gravity_a = 1.6f;
   driver_.M2006Motor(1).ConfigADRC()
       .AsPosC()
       .ADRC_Womega(42.0f, 9.6f)
-      .ADRC_Physic(6.0e-5f, 0.18f, 0.0868f)
+      .ADRC_Physic(7.5e-5f, 0.18f, 0.0868f)
       .ADRC_Limit(4.0f)
       .ADRC_MaxPlannedVel(6000.0f)
       .ADRC_SOTF(0.3f)
@@ -58,10 +73,10 @@ void CatchBlock::Start()
   driver_.M2006Motor(4).ConfigADRC()
       .AsPosC()
       .ADRC_Womega(42.0f, 9.6f)
-      .ADRC_Physic(6.0e-5f, 0.18f, 0.0868f)
+      .ADRC_Physic(9.0e-5f, 0.18f, 0.0868f)
       .ADRC_Limit(4.0f)
       .ADRC_MaxPlannedVel(6000.0f)
-      .ADRC_SOTF(0.3f)
+      .ADRC_SOTF(0.5f)
       .Feedforward([](const FeedforwardInfo &)
       {
         return CatchBlock::debug.right_lift.motor.direction * right_lift_gravity_a;
@@ -90,24 +105,22 @@ void CatchBlock::Start()
 
   // 左输送，C610 ID 3。
   driver_.M2006Motor(3).ConfigADRC()
-      .AsSpeedC()
+      .AsPosC()
       .ADRC_Womega(42.0f, 9.6f)
       .ADRC_Physic(5.0e-5f, 0.18f, 0.0868f)
       .ADRC_Limit(3.0f)
-      .SpdLimit(10000.0f)
       .ADRC_MaxPlannedVel(6000.0f)
       .ADRC_SOTF(0.3f)
       .Apply();
 
   // 右输送，C610 ID 6。
   driver_.M2006Motor(6).ConfigADRC()
-      .AsSpeedC()
+      .AsPosC()
       .ADRC_Womega(42.0f, 9.6f)
-      .ADRC_Physic(5.0e-5f, 0.18f, 0.0868f)
+      .ADRC_Physic(2.0e-4f, 0.18f, 0.0868f)
       .ADRC_Limit(3.0f)
-      .SpdLimit(10000.0f)
       .ADRC_MaxPlannedVel(6000.0f)
-      .ADRC_SOTF(0.3f)
+      .ADRC_SOTF(0.4f)
       .Apply();
 
   driver_.StartObservation();

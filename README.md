@@ -40,6 +40,14 @@ Reactor70 通过 CAN1 控制六台 M2006/C610 和两台 J4310。`catch_block` �
 
 程序运行时，在 Keil Watch 将 `CatchBlock::debug.send_to_both.clamp.set_zero` 写为 `1`。标志初始为 `0`，固件接收请求后自动清回 `0`，并清除两侧待执行的开合步进。已使能且在线的开合轴各自从当前位置向全开端回零，失能的轴等到使能且在线后再回零。两侧到达各自的全开原点后，分别查看 `left_clamp.position_code` 和 `right_clamp.position_code` 确认读数接近零。
 
+### 左右开合轴自动夹紧
+
+1. 在 Keil Watch 中给 `CatchBlock::debug.enable_both.clamp` 写 `1`，等两轴归零，再把物块放在取块位置。
+2. 给 `CatchBlock::debug.send_to_both.clamp.grip` 写 `1`。左右轴各自探测，先确认的一侧先输出保夹电流。可观察两侧的 `current_a` 和 `position_code`，以及 `left_grip.z3_rad_s2` 和 `right_grip.z3_rad_s2` 的最近一次探测值。
+3. 将 `grip` 写回 `0` 后，撤掉保夹电流并恢复手动开合步进。任一侧超时、到达行程上限、在预期位置前堵转、失能或掉线，以及手动重新调零，都会将 `grip` 自动清零。
+
+开合轴全开到物块约 20 mm。当前从全开位置起允许在 10–35 mm 内确认，闭合探测超时 1.6 秒。`catch_block.cpp` 中的夹紧试调值为 `|z3| > 4500 rad/s²` 连续 10 拍（约 50 ms），确认后用 2.5 A 保夹。该电流指令受开合轴 3 A 限幅，阈值和保夹电流以实机调试为准。
+
 ### 标定 J4310 零点
 
 支撑好机构并让对应俯仰轴失能，保持程序运行。把输出轴摆到机械基准，确认 `rad` 随轴转动更新，再将 `left_pitch.set_zero` 或 `right_pitch.set_zero` 写为 `1`。固件收到后清除请求，驱动器反馈失能且 CAN 邮箱可用时发送一次设零帧，并等待至少 30 ms 再给该轴发指令。标志清零表示请求已处理，设零结果看同一位置的 `rad` 是否接近零。
