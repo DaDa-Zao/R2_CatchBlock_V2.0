@@ -61,7 +61,7 @@ struct CatchBlockPairTargets
   {
     float position = 0.0f; // 相对步进，单位为转子 code。
     bool set_zero = false; // 写 1 请求左右开合轴重新回零。
-    bool grip = false; // 写 1 探测并保夹，写 0 退出夹紧调试。
+    bool grip = false; // 写 1 提交一次夹紧指令，接收后清零。
     CatchBlockClampGripFeedback left_grip;
     CatchBlockClampGripFeedback right_grip;
   };
@@ -95,6 +95,7 @@ struct CatchBlockDebug
   CatchBlockM2006 left_lift, right_lift, left_clamp, right_clamp;
   CatchBlockFeed left_feed, right_feed;
   CatchBlockJ4310 left_pitch, right_pitch;
+  uint8_t command; // Keil 从 0 写 1、2 或 3 触发对应动作组，固件不清零。
 };
 
 class CatchBlockDriver
@@ -123,10 +124,8 @@ public:
     int32_t fast_step_code; // 正常探测的转子 code/拍。
     float z3_threshold_rad_s2;
     uint32_t contact_ticks; // 连续超阈值的确认拍数。
-    float min_contact_code; // 允许确认夹紧的最小位置，以全开零点为基准。
-    float close_limit_code; // 自动闭合上限，以全开零点为基准。
-    uint32_t timeout_ms;
     float hold_current_a; // 夹紧确认后的闭合电流幅值。
+    int32_t close_limit_code; // 单侧自动闭合上限，相对全开零点，单位为转子 code。
   };
 
   /** @brief 注册八轴 CAN 驱动。 @note 由应用在启动调度前调用。 */
@@ -175,8 +174,8 @@ private:
     void ConfigureClampHoming(const ClampHomingSettings &settings,
                               volatile bool *pair_set_zero = nullptr);
     /** @brief 绑定夹紧参数、组命令和本轴反馈。 @note 启动 C610 控制任务前调用。 */
-    void ConfigureClampGrip(const ClampGripSettings &settings, volatile bool &request,
-                            volatile CatchBlockClampGripFeedback &feedback);
+    void ConfigureClampGrip(const ClampGripSettings &settings, volatile CatchBlockClampGripFeedback &feedback,
+                            volatile bool *pair_grip = nullptr);
     MotorDJI &Motor() { return motor_; }
     void StartObservation() { resetting_adrc_ = false; }
 
@@ -188,9 +187,10 @@ private:
     void GetClampOrigin();
     /** @brief 向闭合端探测并确认夹紧。 @note 闭合期间每 5 ms 调用，会下发位置目标。 */
     bool IsClamped();
-    /** @brief 处理夹紧启停、行程和超时。 @note 在控制任务中调用，返回是否占用开合轴。 */
-    bool RunClampGrip(bool enable, const moto_measure_t &feedback);
-    bool ClampReady() const;
+    /** @brief 从实测位置开始夹紧。 @note 已使能且归零的开合轴在控制任务中响应。 */
+    void RequestClampGrip();
+    /** @brief 更新夹紧探测及闭合限位。 @note 未到限位且确认夹紧时返回 true。 */
+    bool RunClampGrip(int32_t position_code);
     /** @brief 将闭环目标和观测器重置到当前位置。 @note 重置时暂停该轴的中断观测。 */
     void ResetControl();
     static void Decode(void *context);
@@ -214,11 +214,10 @@ private:
     bool clamp_origined_ = false;
     int32_t clamp_origin_code_ = 0; // 全开时的电机原始多圈位置。
     ClampGripSettings clamp_grip_settings_{};
-    volatile bool *clamp_grip_request_ = nullptr;
+    volatile bool *clamp_pair_grip_ = nullptr;
     volatile CatchBlockClampGripFeedback *clamp_grip_feedback_ = nullptr;
-    uint32_t clamp_grip_start_ms_ = 0;
     uint32_t last_clamp_grip_probe_ms_ = 0;
-    uint32_t clamp_grip_ticks_ = 0; // 本次闭合探测总拍数。
+    uint32_t clamp_grip_ticks_ = 0; // 本次闭合探测总拍数，0 表示尚未开始。
     uint32_t clamp_contact_ticks_ = 0; // z3 连续超阈值拍数。
     float clamp_grip_target_code_ = 0.0f; // 机构方向，相对全开零点。
   };
