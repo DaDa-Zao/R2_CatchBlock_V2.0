@@ -9,7 +9,7 @@ Reactor70 通过 CAN1 控制六台 M2006/C610 和两台 J4310。`catch_block` �
 | 输送 | `left_feed` / 3 / −1 | `right_feed` / 6 / +1 |
 | 俯仰 | `left_pitch` / 7 / +1 | `right_pitch` / 8 / −1 |
 
-左右以站在机器人后方、朝取块方向时为准。机构正方向为滑车上升、夹爪夹紧、向下输送、长臂向内。J4310 的反馈 ID 为 `0x17` 和 `0x18`。
+左右以站在机器人后方、朝取块方向时为准。机构正方向为滑车上升、夹爪夹紧、从机构内部向外出料、长臂向内。J4310 的反馈 ID 为 `0x17` 和 `0x18`。
 
 ## M2006 ADRC 参数
 
@@ -43,8 +43,10 @@ Reactor70 通过 CAN1 控制六台 M2006/C610 和两台 J4310。`catch_block` �
 ### 左右开合轴自动夹紧
 
 1. 在 Keil Watch 中给 `CatchBlock::debug.enable_both.clamp` 写 `1`，等两轴归零，再把物块放在取块位置。
-2. 给 `CatchBlock::debug.send_to_both.clamp.grip` 写 `1`，固件接收后自动清零。已使能且归零的轴各自闭合，连续 10 拍（约 50 ms）满足 `|z3| > 4500 rad/s²` 后，按 2.5 A 保夹。可观察两侧 `current_a` 以及 `left_grip.z3_rad_s2`、`right_grip.z3_rad_s2`。
+2. 给 `CatchBlock::debug.send_to_both.clamp.grip` 写 `1`，固件接收后自动清零。已使能且归零的轴各自闭合，连续 10 拍（约 50 ms）满足 `|z3| > 5500 rad/s²` 后，按 2.0 A 保夹。可观察两侧 `current_a` 以及 `left_grip.z3_rad_s2`、`right_grip.z3_rad_s2`。
 3. 停止输出用原有的 `enable_both.clamp = 0`，张开用原有的 `set_zero = 1`。
+
+夹紧确认只做一次，之后按设定电流保夹。单轴或双轴开始送料时，从当时的开合位置起，每侧最多再收拢 `512 code`（约 0.15 mm）。达到这个边界后，开合轴保持位置，电流仍受保夹电流限制。
 
 单侧自动闭合上限为 110 mm（366410 转子 code），由各轴全开零点起算。到达上限时，该侧结束探测或保夹。夹紧阈值和保夹电流为 `catch_block.cpp` 中的实机试调值，保夹电流受开合轴 3 A 限幅。
 
@@ -90,5 +92,18 @@ Reactor70 通过 CAN1 控制六台 M2006/C610 和两台 J4310。`catch_block` �
 ### 动作组 3
 
 在 Keil Watch 将 `CatchBlock::debug.command` 从 `0` 改为 `3` 触发一次。使能前将左右俯仰轴的 `target_rad` 都设为 `0.5 rad`。使能后等 1.5 秒，写入 `send_to_both.clamp.position = 70000`，让左右开合轴各走一次相对闭合步进，单位为转子 code。再等 2 秒写入 `send_to_both.feed.position = 500000` 后结束。开合轴处于自动保夹时，驱动优先执行保夹。
+
+### 动作组 4
+
+固定物块起始位置及机器人与柜台的相对位置。升降在最低点上电，俯仰使用已标定的零点。在 `CatchBlock::debug.action4` 写入实物标定值，再将 `command` 从 `0` 写为 `4`。动作先把两侧俯仰目标写为 `0.5 rad`，再使能八轴，依次归零并到起始角、夹紧、升降和出料。各步按反馈进入下一步，夹紧后等两侧确认保夹才下发升降目标。完成或中止后先将 `command` 写回 `0`，再写 `4` 可重跑。动作中查看左右俯仰轴各自的目标角和实测角。
+
+| 参数 | 含义 |
+| --- | --- |
+| `lift_code` | 送料时保持的升降高度，单位转子 code，初值 490000。 |
+| `PitchFinalPos_rad` | 走到起抬点后，下发给左右俯仰轴的最终角度，单位 rad。 |
+| `PitchStartRaise_code`、`ClampStartRelax_code`、`FeedPosSum_code` | 开始抬出口、减夹并保持开度、送料终点。三个值取左右输送轴 `position_code` 从本次送料起点算起的正行程，单位转子 code，严格递增。 |
+| `grip_current_a`、`feed_grip_current_a` | 正常保夹和减夹电流，初值分别为 2.0 A 和 1.0 A。到收拢边界后，这两个值作为位置保持的电流上限。减夹电流须小于保夹电流，且两者均为正值。 |
+
+输送驱动沿用左右轴的 `motor.direction`，两侧 `position_code` 都以向外出料为正。送料行程和出料角预留给实机标定，初值校验未通过时动作不会使能电机。送料开始时，位置环一次收到总行程目标。到减夹点后，开合轴保持各自当时的位置，并用末段电流限幅，皮带继续走到终点。实机标定起抬点时，确认物块离带前俯仰能抬到需要的角度。动作期间观察各轴的 `position_code`、俯仰 `rad` 和开合 `left_grip`、`right_grip`，避免同时下发手动轴指令。到位或中止可在 `[Action4]` 日志查看，`disable_all = 1` 优先失能。
 
 后续新增控制逻辑前，先说明逻辑内容和用途，征得许可后再实现。

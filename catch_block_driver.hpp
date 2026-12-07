@@ -77,6 +77,18 @@ struct CatchBlockPairTargets
   Pitch pitch;
 };
 
+struct CatchBlockAction4Settings
+{
+  float lift_code = 590000.0f; // 送料时固定的升降高度，最低点为 0 code。
+  float PitchFinalPos_rad = 0.7f; // 送料时俯仰最终要到的角度，单位 rad。
+  // 下面三个行程都从皮带开始送料的位置算起，单位 code。
+  int32_t PitchStartRaise_code = 100000; // 送到这里开始抬出口。
+  int32_t ClampStartRelax_code = 800000; // 送到这里减小夹持电流上限，保持当前开度。
+  int32_t FeedPosSum_code = 1000000; // 这一趟总共送多远。
+  float grip_current_a = 2.0f; // 正常夹住物块用的电流，单位 A。
+  float feed_grip_current_a = 1.0f; // 末段轻夹物块用的电流，单位 A。
+};
+
 struct CatchBlockPairEnable
 {
   // -1 空闲，0 提交失能，1 提交使能。
@@ -95,7 +107,8 @@ struct CatchBlockDebug
   CatchBlockM2006 left_lift, right_lift, left_clamp, right_clamp;
   CatchBlockFeed left_feed, right_feed;
   CatchBlockJ4310 left_pitch, right_pitch;
-  uint8_t command; // Keil 从 0 写 1、2 或 3 触发对应动作组，固件不清零。
+  uint8_t command; // Keil 从 0 写 1 至 4 触发对应动作组，固件不清零。
+  CatchBlockAction4Settings action4;
 };
 
 class CatchBlockDriver
@@ -140,8 +153,42 @@ public:
   void StartObservation();
   /** @brief 处理总使能并交替更新左右俯仰。 @note 应用每 5 ms 调用一次。 */
   void RunPitch(volatile CatchBlockDebug &debug);
+  /** @brief 启动动作组准备。 @note 停住升降和输送，回零开合并设置起始俯仰。 */
+  void PrepareAction(volatile CatchBlockDebug &debug, float pitch_rad, float grip_current_a);
+  /** @brief 停止动作组运动。 @note 由各轴所在的任务应用停止请求。 */
+  void StopAction(volatile CatchBlockDebug &debug);
+  /** @brief 设置动作中的双侧俯仰角。 @note 保留 Keil 中设定的起始角。 */
+  void SetActionPitch(volatile CatchBlockDebug &debug, float target_rad);
+  /** @brief 设置双侧输送绝对目标。 @note 目标使用机构坐标，单位转子 code。 */
+  void MoveFeedTo(float left_code, float right_code);
+  /** @brief 设定动作保夹电流或送料时的保夹限流。 @note 0 恢复启动配置。 */
+  void SetGripCurrent(float current_a) { action_.grip_current_a = current_a; }
+  /** @brief 保持两侧当前开度。 @note 开合驱动处理后清除请求。 */
+  void HoldCurrentClampOpening() { action_.hold_opening = true; }
+  /** @brief 查询开度保持请求是否处理完毕。 @note 由动作任务等待。 */
+  bool ClampOpeningHeld() const { return !action_.hold_opening; }
+  /** @brief 查询八轴是否就绪。 @note 各控制任务发布反馈。 */
+  bool AxesReady() const;
+  /** @brief 查询准备动作是否执行完毕。 @note 包括开合回零和升降、输送停止请求。 */
+  bool ActionPrepared() const;
+  /** @brief 查询两侧夹紧是否已确认。 @note 送料固定开度时仍保留夹紧确认。 */
+  bool ClampsHolding() const;
 
 private:
+  // 动作任务写入，Control 消费 M2006 请求，App 消费俯仰请求。
+  struct ActionCommands
+  {
+    float grip_current_a = 0.0f;
+    float left_feed_code = 0.0f;
+    float right_feed_code = 0.0f;
+    bool move_feed = false;
+    bool hold_lift = false;
+    bool hold_clamp = false;
+    bool hold_feed = false;
+    bool hold_pitch = false;
+    bool hold_opening = false;
+  };
+
   class M2006
   {
   public:
@@ -167,20 +214,28 @@ private:
       bool relative_position = false;
     };
 
-    void Init(uint8_t id, Signals signals, const volatile bool &disable_all,
+    void Init(uint8_t id, Signals signals, const volatile bool &disable_all, volatile ActionCommands &action,
               M2006 *right = nullptr, volatile int8_t *enable_both = nullptr,
               volatile float *pair_target = nullptr);
-    /** @brief 设置开合轴回零参数。 @note 启动 C610 控制任务前绑定双轴调零标志到左轴。 */
-    void ConfigureClampHoming(const ClampHomingSettings &settings,
-                              volatile bool *pair_set_zero = nullptr);
+    /** @brief 设置开合轴回零参数。 @note 启动 C610 控制任务前调用。 */
+    void ConfigureClampHoming(const ClampHomingSettings &settings);
     /** @brief 绑定夹紧参数、组命令和本轴反馈。 @note 启动 C610 控制任务前调用。 */
     void ConfigureClampGrip(const ClampGripSettings &settings, volatile CatchBlockClampGripFeedback &feedback,
-                            volatile bool *pair_grip = nullptr);
+                            volatile CatchBlockPairTargets::Clamp &pair);
+    /** @brief 绑定送料时需要限制继续收拢的开合轴。 @note 控制任务启动前调用。 */
+    void BindFeedClamps(M2006 &left, M2006 &right);
     MotorDJI &Motor() { return motor_; }
     void StartObservation() { resetting_adrc_ = false; }
+    bool Ready() const { return ready_; }
+    bool Homed() const { return clamp_origined_; }
+    bool Holding() const { return clamp_holding_; }
 
   private:
     void ApplyPairCommands(bool disable_all);
+    /** @brief 应用成组相对步进、绝对送料和停止请求。 @note 由左输送轴控制回调调用。 */
+    void ApplyFeedCommands();
+    /** @brief 停止当前轴的位置运动。 @note 只在控制任务内重置位置目标。 */
+    void HoldCurrentPosition();
     /** @brief 请求从实测位置重新回零。 @note 在控制任务中调用，清除待执行的开合步进。 */
     void RequestClampHoming();
     /** @brief 用 ADRC 扰动观测寻找全开原点。 @note 回零期间每 5 ms 调用一次。 */
@@ -189,6 +244,14 @@ private:
     bool IsClamped();
     /** @brief 从实测位置开始夹紧。 @note 已使能且归零的开合轴在控制任务中响应。 */
     void RequestClampGrip();
+    /** @brief 退出电流保夹并保持当前开度。 @note 控制任务在两轴就绪后调用。 */
+    void HoldClampOpening();
+    /** @brief 送料开始时限制夹爪继续收拢的距离。 @note 已夹紧时保留电流保夹。 */
+    void LimitGripForFeed();
+    /** @brief 获取保夹电流或固定开度的限流值。 @note 单位 A。 */
+    float GripCurrent() const;
+    /** @brief 停止回零或开合位置运动。 @note 已确认夹紧时保留保夹输出。 */
+    void StopClampMotion();
     /** @brief 更新夹紧探测及闭合限位。 @note 未到限位且确认夹紧时返回 true。 */
     bool RunClampGrip(int32_t position_code);
     /** @brief 将闭环目标和观测器重置到当前位置。 @note 重置时暂停该轴的中断观测。 */
@@ -198,23 +261,30 @@ private:
     MotorDJI motor_;
     Signals signals_{};
     const volatile bool *disable_all_ = nullptr;
+    volatile ActionCommands *action_ = nullptr;
     M2006 *right_ = nullptr;
+    M2006 *left_clamp_ = nullptr;
+    M2006 *right_clamp_ = nullptr;
     volatile float *pair_target_ = nullptr;
     float last_pair_target_ = 0.0f;
     volatile int8_t *enable_both_ = nullptr;
     volatile bool resetting_adrc_ = true;
     ClampHomingSettings clamp_homing_settings_{};
     bool clamp_homing_configured_ = false;
-    volatile bool *clamp_pair_set_zero_ = nullptr;
+    float feed_target_code_ = 0.0f;
+    bool feed_target_pending_ = false;
     bool clamp_restart_requested_ = false;
     uint32_t clamp_probe_ticks_ = 0; // 本次回零函数已执行的总拍数。
     int32_t clamp_probe_code_ = 0; // 机构方向，负值向全开端移动。
     uint32_t clamp_probe_count_ = 0; // z3 连续超阈值的拍数。
     uint32_t last_clamp_probe_ms_ = 0;
-    bool clamp_origined_ = false;
+    volatile bool ready_ = false;
+    volatile bool clamp_origined_ = false;
+    volatile bool clamp_holding_ = false;
     int32_t clamp_origin_code_ = 0; // 全开时的电机原始多圈位置。
+    int32_t clamp_feed_limit_code_ = 0; // 本次保夹可收拢到的位置，相对全开原点。
     ClampGripSettings clamp_grip_settings_{};
-    volatile bool *clamp_pair_grip_ = nullptr;
+    volatile CatchBlockPairTargets::Clamp *clamp_pair_ = nullptr;
     volatile CatchBlockClampGripFeedback *clamp_grip_feedback_ = nullptr;
     uint32_t last_clamp_grip_probe_ms_ = 0;
     uint32_t clamp_grip_ticks_ = 0; // 本次闭合探测总拍数，0 表示尚未开始。
@@ -227,6 +297,7 @@ private:
   public:
     void Init(uint8_t id, const PitchSpeedSettings &pitch_speed);
     void Run(volatile CatchBlockJ4310 &debug, bool disable_all);
+    bool Ready() const { return ready_; }
   private:
     bool Send(uint8_t *data) const;
     MotorDM_Driver driver_;
@@ -236,8 +307,10 @@ private:
     PitchSpeedSettings pitch_speed_{};
     bool enabled_ = false;
     bool zero_settling_ = false;
+    volatile bool ready_ = false;
   };
 
+  volatile ActionCommands action_{};
   M2006 m2006_[6];
   J4310 j4310_[2];
   CatchBlockJ4310::PosVel last_pitch_group_target_{};

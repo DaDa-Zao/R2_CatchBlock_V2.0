@@ -1,22 +1,20 @@
 #include "catch_block.hpp"
 #include "bsp_halport.hpp"
-
-static constexpr float default_pitch_speed_rad_s = 20.0f;
-static constexpr float action_delay_s = 2.0f;
-static constexpr float action_grip_delay_s = 1.0f;
-static constexpr float action_lift_top_code = 490000.0f;
+#include "bsp_log.hpp"
+#include <cmath>
 
 volatile CatchBlockDebug CatchBlock::debug{
     false, // 全部使能请求。
     false, // 全部失能标志。
-    {{}, {}, {}, {default_pitch_speed_rad_s}}, // 双轴目标。
+    {{}, {}, {}, {20.0f}}, // 双轴目标。
     {}, // 双轴使能指令初始为 -1。
     {{-1}}, {{+1}}, // 左右升降
     {{-1}}, {{+1}}, // 左右开合
     {{-1}}, {{+1}}, // 左右输送
-    {{-1}, {0.0f, default_pitch_speed_rad_s}},
-    {{+1}, {0.0f, default_pitch_speed_rad_s}},
+    {{-1}, {0.0f, 20.0f}},
+    {{+1}, {0.0f, 20.0f}},
     0, // 动作组选择初始值。
+    {}, // 动作组 4 实物标定参数。
 };
 
 void CatchBlock::Start()
@@ -38,14 +36,14 @@ void CatchBlock::Start()
       20,
       24,
       1800,
-      5000.0f,
+      5000.0f,//原先3800.0f
       8,
   };
   constexpr CatchBlockDriver::ClampGripSettings left_clamp_grip{
       12,                         // 慢速起步约 60 ms。
       60,                         // 起步步长，转子 code/拍。
       1800,                       // 正常步长，目标约 108 mm/s。
-      9000.0f, //原先4500.0f              // 夹紧 z3 阈值，rad/s²，实机试调初值。
+      5500.0f,                    // 夹紧 z3 阈值，rad/s²，实机试调值。
       10,                         // 连续确认约 50 ms。
       2.0f,                       // 保夹电流，A，实机试调初值。
       110 * 3331,                 // 单侧闭合上限 110 mm，按实测 code/mm 换算。
@@ -140,9 +138,17 @@ void CatchBlock::ProcessDebugCommand()
   {
     RunAction1();
   }
-  else if (command == 2 || command == 3)
+  else if (command == 2)
   {
-    RunFeedAction(command == 3);
+    RunAction2();
+  }
+  else if (command == 3)
+  {
+    RunAction3();
+  }
+  else if (command == 4)
+  {
+    RunAction4();
   }
 }
 
@@ -154,7 +160,7 @@ void CatchBlock::RunAction1()
   }
 
   debug.enable_all = true;
-  Seq::Wait(action_delay_s);
+  Seq::Wait(2.0f);
   if (debug.disable_all)
   {
     return;
@@ -162,23 +168,33 @@ void CatchBlock::RunAction1()
 
   auto &targets = debug.send_to_both;
   targets.clamp.grip = true;
-  Seq::Wait(action_grip_delay_s);
+  Seq::Wait(1.0f);
   if (debug.disable_all)
   {
     return;
   }
 
-  targets.lift.position = action_lift_top_code;
-  Seq::Wait(action_delay_s);
+  targets.lift.position = 490000.0f;
+  Seq::Wait(2.0f);
   targets.lift.position = 0.0f;
-  Seq::Wait(action_delay_s);
+  Seq::Wait(2.0f);
   if (!debug.disable_all)
   {
     targets.clamp.set_zero = true;
   }
 }
 
-void CatchBlock::RunFeedAction(bool use_clamp_step)
+void CatchBlock::RunAction2()
+{
+  RunClampAndFeed(false);
+}
+
+void CatchBlock::RunAction3()
+{
+  RunClampAndFeed(true);
+}
+
+void CatchBlock::RunClampAndFeed(bool use_clamp_step)
 {
   const float pitch_target_rad = use_clamp_step ? 0.5f : 0.65f;
   constexpr float clamp_step_code = 70000.0f;
@@ -219,11 +235,186 @@ void CatchBlock::RunFeedAction(bool use_clamp_step)
   {
     targets.clamp.grip = true;
   }
-  Seq::Wait(action_delay_s);
+  Seq::Wait(2.0f);
   if (!debug.disable_all)
   {
     targets.feed.position = feed_step_code;
   }
+}
+
+/** @brief 等待动作条件或退出。 @note 每 5 ms 让出任务，电机闭环继续运行。 */
+template <class Condition, class Interlock>
+static bool WaitAction4(CatchBlockDriver &driver, const char *operation, Condition reached,
+                       Interlock check, uint32_t settle_ms = 0)
+{
+  auto &debug = CatchBlock::debug;
+  uint32_t settle_start_ms = HAL_GetTick();
+  while (true)
+  {
+    const char *fault = debug.disable_all ? "disabled" : check();
+    if (fault != nullptr)
+    {
+      driver.StopAction(debug);
+      BspLog_LogWarning("[Action4] %s: %s", operation, fault);
+      return false;
+    }
+    const uint32_t now = HAL_GetTick();
+    if (!reached())
+    {
+      settle_start_ms = now;
+    }
+    else if (now - settle_start_ms >= settle_ms)
+    {
+      return true;
+    }
+    Seq::Wait(0.005f); // 每 5 ms 看一次电机反馈。
+  }
+}
+
+void CatchBlock::RunAction4()
+{
+  constexpr float pitch_tolerance_rad = 0.04f; // 俯仰差这么多以内算到位。
+  constexpr float lift_tolerance_code = 5000.0f; // 升降差这么多以内算到位。
+  constexpr float feed_tolerance_code = 3000.0f; // 送料差这么多以内算到位。
+  constexpr float feed_skew_limit_code = 30000.0f; // 两条皮带相差超过此值就停。
+  constexpr float max_clamp_current_a = 3.0f; // 开合电机允许的最大电流。
+  const float start_pitch_rad = 0.5f; // 夹块和开始送料的角度。
+  const auto &input = debug.action4;
+  CatchBlockAction4Settings settings;
+  settings.lift_code = input.lift_code;
+  settings.PitchFinalPos_rad = input.PitchFinalPos_rad;
+  settings.PitchStartRaise_code = input.PitchStartRaise_code;
+  settings.ClampStartRelax_code = input.ClampStartRelax_code;
+  settings.FeedPosSum_code = input.FeedPosSum_code;
+  settings.grip_current_a = input.grip_current_a;
+  settings.feed_grip_current_a = input.feed_grip_current_a;
+  if (debug.disable_all)
+  {
+    BspLog_LogWarning("[Action4] Disabled");
+    return;
+  }
+  if (!std::isfinite(settings.lift_code) || settings.lift_code < 0.0f ||
+      !std::isfinite(settings.PitchFinalPos_rad) ||
+      fabsf(settings.PitchFinalPos_rad - start_pitch_rad) <= pitch_tolerance_rad ||
+      settings.PitchStartRaise_code <= 0 || settings.ClampStartRelax_code <= settings.PitchStartRaise_code ||
+      settings.FeedPosSum_code <= settings.ClampStartRelax_code ||
+      !std::isfinite(settings.grip_current_a) || settings.grip_current_a > max_clamp_current_a ||
+      !std::isfinite(settings.feed_grip_current_a) || settings.feed_grip_current_a <= 0.0f ||
+      settings.feed_grip_current_a >= settings.grip_current_a)
+  {
+    BspLog_LogWarning("[Action4] Calibrate feed travel, pitch and clamp settings");
+    return;
+  }
+
+  auto &targets = debug.send_to_both;
+  auto &clamp = targets.clamp;
+  const auto axis_fault = [&]() -> const char *
+  {
+    return driver_.AxesReady() ? nullptr : "axis disabled or feedback lost";
+  };
+  const auto pitch_near = [&](float angle_rad)
+  {
+    return fabsf(debug.left_pitch.rad - angle_rad) <= pitch_tolerance_rad &&
+           fabsf(debug.right_pitch.rad - angle_rad) <= pitch_tolerance_rad;
+  };
+
+  driver_.PrepareAction(debug, start_pitch_rad, settings.grip_current_a);
+  if (!WaitAction4(driver_, "home and pitch ready", [&]()
+      {
+        return driver_.AxesReady() && !clamp.set_zero && driver_.ActionPrepared() && pitch_near(start_pitch_rad);
+      }, []() -> const char * { return nullptr; }, 40)) // 到位保持 40 ms。
+  {
+    return;
+  }
+
+  clamp.grip = true;
+  if (!WaitAction4(driver_, "grip", [&]() { return driver_.ClampsHolding(); }, axis_fault))
+  {
+    return;
+  }
+
+  const uint32_t lift_mask = __get_PRIMASK();
+  __disable_irq();
+  targets.lift.position = settings.lift_code;
+  debug.left_lift.position = settings.lift_code;
+  debug.right_lift.position = settings.lift_code;
+  __set_PRIMASK(lift_mask);
+  if (!WaitAction4(driver_, "lift", [&]()
+      {
+        return fabsf(debug.left_lift.position_code - settings.lift_code) <= lift_tolerance_code &&
+               fabsf(debug.right_lift.position_code - settings.lift_code) <= lift_tolerance_code;
+      }, axis_fault, 50)) // 升降到位保持 50 ms。
+  {
+    return;
+  }
+
+  const uint32_t feed_mask = __get_PRIMASK();
+  __disable_irq();
+  const int32_t left_start_code = debug.left_feed.position_code;
+  const int32_t right_start_code = debug.right_feed.position_code;
+  __set_PRIMASK(feed_mask);
+  const auto move_feed = [&](int32_t travel_code)
+  {
+    // 输送驱动已按各轴 direction 将目标和反馈统一为出料正方向。
+    const float step_code = static_cast<float>(travel_code);
+    driver_.MoveFeedTo(left_start_code + step_code, right_start_code + step_code);
+  };
+
+  float left_travel_code = 0.0f;
+  float right_travel_code = 0.0f;
+  const auto feed_fault = [&]() -> const char *
+  {
+    const char *fault = axis_fault();
+    if (fault != nullptr)
+    {
+      return fault;
+    }
+    const uint32_t sample_mask = __get_PRIMASK();
+    __disable_irq();
+    const int32_t left_code = debug.left_feed.position_code;
+    const int32_t right_code = debug.right_feed.position_code;
+    __set_PRIMASK(sample_mask);
+    left_travel_code = static_cast<int64_t>(left_code) - left_start_code;
+    right_travel_code = static_cast<int64_t>(right_code) - right_start_code;
+    return fabsf(left_travel_code - right_travel_code) > feed_skew_limit_code
+        ? "feed travel mismatch" : nullptr;
+  };
+  const auto feed_past = [&](float travel_code)
+  {
+    return left_travel_code >= travel_code && right_travel_code >= travel_code;
+  };
+
+  move_feed(settings.FeedPosSum_code);
+  if (!WaitAction4(driver_, "feed to pitch point",
+      [&]() { return feed_past(settings.PitchStartRaise_code); }, feed_fault))
+  {
+    return;
+  }
+  driver_.SetActionPitch(debug, settings.PitchFinalPos_rad);
+
+  if (!WaitAction4(driver_, "feed to relax point",
+      [&]() { return feed_past(settings.ClampStartRelax_code); }, feed_fault))
+  {
+    return;
+  }
+  driver_.SetGripCurrent(settings.feed_grip_current_a);
+  driver_.HoldCurrentClampOpening();
+  // 皮带继续送料，等待开合驱动锁住当前开度。
+  if (!WaitAction4(driver_, "hold clamp opening", [&]() { return driver_.ClampOpeningHeld(); }, feed_fault))
+  {
+    return;
+  }
+
+  if (!WaitAction4(driver_, "feed at finish", [&]()
+      {
+        return fabsf(left_travel_code - settings.FeedPosSum_code) <= feed_tolerance_code &&
+               fabsf(right_travel_code - settings.FeedPosSum_code) <= feed_tolerance_code;
+      }, feed_fault, 40)) // 送料到位保持 40 ms。
+  {
+    return;
+  }
+  driver_.SetGripCurrent(0.0f);
+  BspLog_LogInfo("[Action4] Feed complete");
 }
 
 void CatchBlock::Update()

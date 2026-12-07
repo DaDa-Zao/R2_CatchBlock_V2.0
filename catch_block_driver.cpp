@@ -5,6 +5,7 @@
 
 static constexpr float c610_codes_per_amp = MotorDJI_Driver::MAX_CURRENT_CODE_C610 / 10.0f;
 static constexpr uint32_t clamp_probe_period_ms = 5;
+static constexpr int32_t clamp_feed_follow_code = 512; // 输送开始后开合轴最多再收拢约 0.15 mm。
 
 template <class T>
 static T ReadFeedback(const T &feedback)
@@ -46,11 +47,12 @@ static void ApplyPairEnable(volatile int8_t &command, volatile CatchBlockMotor &
 }
 
 void CatchBlockDriver::M2006::Init(uint8_t id, Signals signals,
-                                 const volatile bool &disable_all, M2006 *right,
-                                 volatile int8_t *enable_both, volatile float *pair_target)
+                                 const volatile bool &disable_all, volatile ActionCommands &action,
+                                 M2006 *right, volatile int8_t *enable_both, volatile float *pair_target)
 {
   signals_ = signals;
   disable_all_ = &disable_all;
+  action_ = &action;
   right_ = right;
   pair_target_ = pair_target;
   if (pair_target_ && !signals_.feed)
@@ -63,6 +65,12 @@ void CatchBlockDriver::M2006::Init(uint8_t id, Signals signals,
   __disable_irq();
   motor_.driver.SetCallbacks(Decode, Control, this);
   __set_PRIMASK(mask);
+}
+
+void CatchBlockDriver::M2006::BindFeedClamps(M2006 &left, M2006 &right)
+{
+  left_clamp_ = &left;
+  right_clamp_ = &right;
 }
 
 /** @brief 将 C610 帧解码后的观测交给 MotorDJI。 @note CAN 中断中执行。 */
@@ -78,50 +86,118 @@ void CatchBlockDriver::M2006::Decode(void *context)
 void CatchBlockDriver::M2006::ApplyPairCommands(bool disable_all)
 {
   const auto &right = right_->signals_;
-  if (!signals_.feed)
-  {
-    ApplyPairTarget(*pair_target_, last_pair_target_, *signals_.target, *right.target);
-  }
   ApplyPairEnable(*enable_both_, *signals_.settings, *right.settings, disable_all);
   if (signals_.feed)
   {
-    const float step = *pair_target_;
-    if (step != 0.0f)
+    ApplyFeedCommands();
+    return;
+  }
+
+  ApplyPairTarget(*pair_target_, last_pair_target_, *signals_.target, *right.target);
+  if (!clamp_pair_)
+  {
+    if (action_->hold_lift)
     {
-      *pair_target_ = 0.0f; // 消费一次指令，允许再次提交相同的步进。
-      if (std::isfinite(step) && signals_.settings->enable_flag && right.settings->enable_flag &&
-          motor_.driver.online && right_->motor_.driver.online)
-      {
-        *signals_.target = step;
-        *right.target = step;
-      }
+      HoldCurrentPosition();
+      right_->HoldCurrentPosition();
+      action_->hold_lift = false;
     }
     return;
   }
-  if (!clamp_pair_set_zero_)
+
+  auto &pair = *clamp_pair_;
+  if (action_->hold_clamp)
   {
-    return;
+    pair.set_zero = false;
+    pair.grip = false;
+    action_->hold_opening = false;
+    StopClampMotion();
+    right_->StopClampMotion();
+    action_->hold_clamp = false;
   }
-  if (*clamp_pair_set_zero_)
+  else if (pair.set_zero)
   {
-    *clamp_pair_grip_ = false;
+    pair.grip = false;
+    action_->hold_opening = false;
     RequestClampHoming();
     right_->RequestClampHoming();
-    *clamp_pair_set_zero_ = false;
+    pair.set_zero = false;
   }
-  else if (*clamp_pair_grip_)
+  else if (action_->hold_opening)
   {
-    *clamp_pair_grip_ = false;
+    if (!disable_all && Ready() && right_->Ready() && Homed() && right_->Homed() &&
+        signals_.settings->enable_flag && right.settings->enable_flag &&
+        motor_.driver.online && right_->motor_.driver.online)
+    {
+      HoldClampOpening();
+      right_->HoldClampOpening();
+      action_->hold_opening = false;
+    }
+  }
+  else if (pair.grip)
+  {
     RequestClampGrip();
     right_->RequestClampGrip();
+    pair.grip = false;
   }
 }
 
-void CatchBlockDriver::M2006::ConfigureClampHoming(const ClampHomingSettings &settings,
-                                                 volatile bool *pair_set_zero)
+void CatchBlockDriver::M2006::ApplyFeedCommands()
+{
+  const auto &right = right_->signals_;
+  if (action_->hold_feed)
+  {
+    *pair_target_ = 0.0f;
+    action_->move_feed = false;
+    HoldCurrentPosition();
+    right_->HoldCurrentPosition();
+    action_->hold_feed = false;
+    return;
+  }
+
+  const bool ready = signals_.settings->enable_flag && right.settings->enable_flag &&
+                     motor_.driver.online && right_->motor_.driver.online;
+  if (action_->move_feed)
+  {
+    const float left_target = action_->left_feed_code;
+    const float right_target = action_->right_feed_code;
+    action_->move_feed = false;
+    *pair_target_ = 0.0f;
+    if (ready && std::isfinite(left_target) && std::isfinite(right_target))
+    {
+      *signals_.target = 0.0f;
+      *right.target = 0.0f;
+      feed_target_code_ = left_target;
+      right_->feed_target_code_ = right_target;
+      feed_target_pending_ = true;
+      right_->feed_target_pending_ = true;
+    }
+  }
+  else if (*pair_target_ != 0.0f)
+  {
+    const float step = *pair_target_;
+    *pair_target_ = 0.0f; // 消费一次指令，允许再次提交相同的步进。
+    if (ready && std::isfinite(step))
+    {
+      *signals_.target = step;
+      *right.target = step;
+    }
+  }
+}
+
+void CatchBlockDriver::M2006::HoldCurrentPosition()
+{
+  const auto position_code = ReadFeedback(motor_.driver.measure.total_angle);
+  *signals_.target = signals_.relative_position || signals_.feed
+      ? 0.0f : signals_.settings->direction * static_cast<float>(position_code);
+  feed_target_pending_ = false;
+  ResetControl();
+  motor_.SetPos(static_cast<float>(position_code));
+}
+
+void CatchBlockDriver::M2006::ConfigureClampHoming(const ClampHomingSettings &settings)
 {
   clamp_homing_settings_ = settings;
-  clamp_pair_set_zero_ = pair_set_zero;
   clamp_homing_configured_ = settings.slow_step_code > 0 &&
       settings.fast_step_code >= settings.slow_step_code &&
       std::isfinite(settings.z3_threshold_rad_s2) && settings.z3_threshold_rad_s2 > 0.0f &&
@@ -130,11 +206,11 @@ void CatchBlockDriver::M2006::ConfigureClampHoming(const ClampHomingSettings &se
 
 void CatchBlockDriver::M2006::ConfigureClampGrip(const ClampGripSettings &settings,
                                                volatile CatchBlockClampGripFeedback &feedback,
-                                               volatile bool *pair_grip)
+                                               volatile CatchBlockPairTargets::Clamp &pair)
 {
   clamp_grip_settings_ = settings;
   clamp_grip_feedback_ = &feedback;
-  clamp_pair_grip_ = pair_grip;
+  clamp_pair_ = &pair;
 }
 
 void CatchBlockDriver::M2006::ResetControl()
@@ -147,6 +223,7 @@ void CatchBlockDriver::M2006::ResetControl()
 void CatchBlockDriver::M2006::RequestClampHoming()
 {
   clamp_origined_ = false;
+  clamp_holding_ = false;
   clamp_grip_ticks_ = 0;
   clamp_restart_requested_ = true;
   *signals_.target = 0.0f;
@@ -188,7 +265,8 @@ void CatchBlockDriver::M2006::GetClampOrigin()
 
 void CatchBlockDriver::M2006::RequestClampGrip()
 {
-  if (!clamp_origined_ || !signals_.settings->enable_flag || clamp_grip_ticks_ != 0)
+  if (!clamp_origined_ || !signals_.settings->enable_flag ||
+      !motor_.driver.online || clamp_grip_ticks_ != 0)
   {
     return;
   }
@@ -199,10 +277,59 @@ void CatchBlockDriver::M2006::RequestClampGrip()
     return;
   }
   ResetControl();
+  clamp_holding_ = false;
+  clamp_feed_limit_code_ = clamp_grip_settings_.close_limit_code;
   clamp_grip_target_code_ = position_code;
   clamp_contact_ticks_ = 0;
   last_clamp_grip_probe_ms_ = HAL_GetTick();
   IsClamped();
+}
+
+void CatchBlockDriver::M2006::HoldClampOpening()
+{
+  clamp_grip_ticks_ = 0;
+  clamp_contact_ticks_ = 0;
+  HoldCurrentPosition();
+  motor_.targ_current = 0.0f;
+}
+
+void CatchBlockDriver::M2006::LimitGripForFeed()
+{
+  if (clamp_grip_ticks_ == 0)
+  {
+    return;
+  }
+  if (!clamp_holding_)
+  {
+    HoldClampOpening();
+    return;
+  }
+  const int32_t position_code = *signals_.feedback;
+  if (position_code < clamp_feed_limit_code_ - clamp_feed_follow_code)
+  {
+    clamp_feed_limit_code_ = position_code + clamp_feed_follow_code;
+  }
+}
+
+float CatchBlockDriver::M2006::GripCurrent() const
+{
+  const float requested = action_->grip_current_a;
+  return std::isfinite(requested) && requested > 0.0f ? requested : clamp_grip_settings_.hold_current_a;
+}
+
+void CatchBlockDriver::M2006::StopClampMotion()
+{
+  if (clamp_holding_ && motor_.driver.online)
+  {
+    return;
+  }
+  clamp_grip_ticks_ = 0;
+  clamp_contact_ticks_ = 0;
+  if (!clamp_origined_)
+  {
+    signals_.settings->enable_flag = false;
+  }
+  HoldCurrentPosition();
 }
 
 bool CatchBlockDriver::M2006::IsClamped()
@@ -239,6 +366,19 @@ bool CatchBlockDriver::M2006::IsClamped()
 
 bool CatchBlockDriver::M2006::RunClampGrip(int32_t position_code)
 {
+  if (clamp_holding_)
+  {
+    // 夹紧只判一次。达到收拢边界时，切到位置保持，避免继续挤压。
+    if (position_code >= clamp_feed_limit_code_)
+    {
+      HoldClampOpening();
+      motor_.SetPos(static_cast<float>(clamp_origin_code_) +
+                    signals_.settings->direction * clamp_feed_limit_code_);
+      return false;
+    }
+    return true;
+  }
+
   const auto &settings = clamp_grip_settings_;
   const float limit_code = static_cast<float>(settings.close_limit_code);
   const float limit_target = clamp_origin_code_ + signals_.settings->direction * limit_code;
@@ -251,10 +391,6 @@ bool CatchBlockDriver::M2006::RunClampGrip(int32_t position_code)
     ResetControl();
     return false;
   }
-  if (clamp_contact_ticks_ >= settings.contact_ticks)
-  {
-    return true;
-  }
   const uint32_t now = HAL_GetTick();
   if (now - last_clamp_grip_probe_ms_ < clamp_probe_period_ms)
   {
@@ -262,7 +398,8 @@ bool CatchBlockDriver::M2006::RunClampGrip(int32_t position_code)
   }
   last_clamp_grip_probe_ms_ = now;
   clamp_grip_target_code_ = fminf(clamp_grip_target_code_, limit_code);
-  return IsClamped();
+  clamp_holding_ = IsClamped();
+  return clamp_holding_;
 }
 
 /** @brief 应用 Keil 调试指令并调用 MotorDJI 闭环。 @note 在 1 ms 控制任务执行。 */
@@ -291,8 +428,8 @@ int16_t CatchBlockDriver::M2006::Control(void *context)
     feed->speed_rpm = direction * feedback.speed_rpm;
   }
   const bool enable = settings.enable_flag && !disable_all &&
-                      (!feed || motor.driver.online) &&
-                      (!clamp_needs_origin || (axis.clamp_homing_configured_ && motor.driver.online));
+                      ((!feed && !signals.relative_position) || motor.driver.online) &&
+                      (!clamp_needs_origin || axis.clamp_homing_configured_);
   if (enable && (!motor.driver.enabled || axis.clamp_restart_requested_))
   {
     axis.ResetControl();
@@ -326,12 +463,16 @@ int16_t CatchBlockDriver::M2006::Control(void *context)
   else if (feed)
   {
     const float step = *signals.target;
-    if (step != 0.0f)
+    if (axis.feed_target_pending_ || step != 0.0f)
     {
+      const float target = axis.feed_target_pending_ ? direction * axis.feed_target_code_
+          : static_cast<float>(feedback.total_angle) + direction * step;
+      axis.feed_target_pending_ = false;
       *signals.target = 0.0f; // 失能或离线时丢弃步进，避免恢复后重放。
-      const float target = static_cast<float>(feedback.total_angle) + direction * step;
       if (enable && std::isfinite(target))
       {
+        axis.left_clamp_->LimitGripForFeed();
+        axis.right_clamp_->LimitGripForFeed();
         motor.SetPos(target);
       }
     }
@@ -352,6 +493,7 @@ int16_t CatchBlockDriver::M2006::Control(void *context)
     }
     else if (enable && *signals.target != 0.0f)
     {
+      axis.clamp_holding_ = false;
       const float step = *signals.target;
       motor.SetPos(static_cast<float>(feedback.total_angle) + direction * step);
       *signals.target = 0.0f; // 步进已接收，位置环继续保持本次换算出的目标。
@@ -368,12 +510,22 @@ int16_t CatchBlockDriver::M2006::Control(void *context)
   else
   {
     motor.driver.Disable();
+    axis.clamp_holding_ = false;
   }
+  axis.ready_ = enable && motor.driver.online && feedback.msg_cnt > 51;
   if (clamped)
   {
-    return motor.ControlCurrent(direction * axis.clamp_grip_settings_.hold_current_a);
+    return motor.ControlCurrent(direction * axis.GripCurrent());
   }
-  return motor.Control();
+  const int16_t current = motor.Control();
+  if (axis.clamp_holding_)
+  {
+    // 固定开度时也遵守保夹限流，并让观测器读取实际下发的电流。
+    const float limit = c610_codes_per_amp * axis.GripCurrent();
+    motor.targ_current = fminf(limit, fmaxf(-limit, motor.targ_current));
+    return static_cast<int16_t>(motor.targ_current);
+  }
+  return current;
 }
 
 /** @brief 按剩余角度规划俯仰速度上限。 @note 达妙驱动器闭环跟踪目标角。 */
@@ -434,6 +586,7 @@ void CatchBlockDriver::J4310::Run(volatile CatchBlockJ4310 &debug, bool disable_
   debug.rad = direction * angle;
   const bool enable = debug.motor.enable_flag && !disable_all;
   const uint32_t now = HAL_GetTick();
+  ready_ = enable && enabled_ && feedback.msg_cnt != 0 && feedback.err_code == DM_ERR_ENABLED;
   if (zero_settling_)
   {
     if (now - last_send_ms_ < 30u)
@@ -499,21 +652,23 @@ void CatchBlockDriver::Init(volatile CatchBlockDebug &debug, const PitchSpeedSet
   auto &targets = debug.send_to_both;
   last_pitch_group_target_.target_rad = targets.pitch.pos_vel.target_rad;
   last_pitch_group_target_.speed_rad_s = targets.pitch.pos_vel.speed_rad_s;
-  m2006_[0].Init(1, debug.left_lift, debug.disable_all, &m2006_[3],
+  m2006_[0].Init(1, debug.left_lift, debug.disable_all, action_, &m2006_[3],
                 &debug.enable_both.lift, &targets.lift.position);
-  m2006_[3].Init(4, debug.right_lift, debug.disable_all);
+  m2006_[3].Init(4, debug.right_lift, debug.disable_all, action_);
 
-  m2006_[1].Init(2, {debug.left_clamp, true}, debug.disable_all, &m2006_[4],
+  m2006_[1].Init(2, {debug.left_clamp, true}, debug.disable_all, action_, &m2006_[4],
                 &debug.enable_both.clamp, &targets.clamp.position);
-  m2006_[4].Init(5, {debug.right_clamp, true}, debug.disable_all);
-  m2006_[1].ConfigureClampGrip(left_clamp_grip, targets.clamp.left_grip, &targets.clamp.grip);
-  m2006_[4].ConfigureClampGrip(right_clamp_grip, targets.clamp.right_grip);
-  m2006_[1].ConfigureClampHoming(left_clamp_homing, &targets.clamp.set_zero);
+  m2006_[4].Init(5, {debug.right_clamp, true}, debug.disable_all, action_);
+  m2006_[1].ConfigureClampGrip(left_clamp_grip, targets.clamp.left_grip, targets.clamp);
+  m2006_[4].ConfigureClampGrip(right_clamp_grip, targets.clamp.right_grip, targets.clamp);
+  m2006_[1].ConfigureClampHoming(left_clamp_homing);
   m2006_[4].ConfigureClampHoming(right_clamp_homing);
 
-  m2006_[2].Init(3, debug.left_feed, debug.disable_all, &m2006_[5],
+  m2006_[2].Init(3, debug.left_feed, debug.disable_all, action_, &m2006_[5],
                 &debug.enable_both.feed, &targets.feed.position);
-  m2006_[5].Init(6, debug.right_feed, debug.disable_all);
+  m2006_[5].Init(6, debug.right_feed, debug.disable_all, action_);
+  m2006_[2].BindFeedClamps(m2006_[1], m2006_[4]);
+  m2006_[5].BindFeedClamps(m2006_[1], m2006_[4]);
 
   j4310_[0].Init(7, pitch_speed);
   j4310_[1].Init(8, pitch_speed);
@@ -525,6 +680,76 @@ void CatchBlockDriver::StartObservation()
   {
     axis.StartObservation();
   }
+}
+
+void CatchBlockDriver::PrepareAction(volatile CatchBlockDebug &debug, float pitch_rad, float grip_current_a)
+{
+  const uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  debug.send_to_both.pitch.pos_vel.target_rad = pitch_rad;
+  SetActionPitch(debug, pitch_rad);
+  action_.hold_lift = true;
+  action_.hold_feed = true;
+  action_.hold_clamp = false;
+  action_.hold_opening = false;
+  action_.grip_current_a = grip_current_a;
+  debug.send_to_both.clamp.set_zero = true;
+  debug.enable_all = true;
+  __set_PRIMASK(mask);
+}
+
+void CatchBlockDriver::StopAction(volatile CatchBlockDebug &debug)
+{
+  const uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  debug.enable_all = false;
+  action_.hold_feed = true;
+  action_.hold_clamp = true;
+  action_.hold_lift = true;
+  action_.hold_pitch = true;
+  __set_PRIMASK(mask);
+}
+
+void CatchBlockDriver::SetActionPitch(volatile CatchBlockDebug &debug, float target_rad)
+{
+  const uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  action_.hold_pitch = false;
+  debug.left_pitch.pos_vel.target_rad = target_rad;
+  debug.right_pitch.pos_vel.target_rad = target_rad;
+  __set_PRIMASK(mask);
+}
+
+void CatchBlockDriver::MoveFeedTo(float left_code, float right_code)
+{
+  const uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  action_.left_feed_code = left_code;
+  action_.right_feed_code = right_code;
+  action_.move_feed = true;
+  __set_PRIMASK(mask);
+}
+
+bool CatchBlockDriver::AxesReady() const
+{
+  for (const auto &axis : m2006_)
+  {
+    if (!axis.Ready())
+    {
+      return false;
+    }
+  }
+  return j4310_[0].Ready() && j4310_[1].Ready();
+}
+
+bool CatchBlockDriver::ActionPrepared() const
+{
+  return !action_.hold_lift && !action_.hold_feed && m2006_[1].Homed() && m2006_[4].Homed();
+}
+
+bool CatchBlockDriver::ClampsHolding() const
+{
+  return m2006_[1].Holding() && m2006_[4].Holding();
 }
 
 void CatchBlockDriver::RunPitch(volatile CatchBlockDebug &debug)
@@ -545,6 +770,14 @@ void CatchBlockDriver::RunPitch(volatile CatchBlockDebug &debug)
       debug.enable_both.pitch = 1;
       __set_PRIMASK(mask);
     }
+  }
+  auto &pitch = debug.send_to_both.pitch;
+  if (action_.hold_pitch)
+  {
+    last_pitch_group_target_.target_rad = pitch.pos_vel.target_rad;
+    left.pos_vel.target_rad = left.rad;
+    right.pos_vel.target_rad = right.rad;
+    action_.hold_pitch = false;
   }
   if (!right_pitch_slot_)
   {
