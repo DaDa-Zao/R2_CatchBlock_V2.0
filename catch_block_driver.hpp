@@ -77,18 +77,6 @@ struct CatchBlockPairTargets
   Pitch pitch;
 };
 
-struct CatchBlockAction4Settings
-{
-  float lift_code = 590000.0f; // 送料时固定的升降高度，最低点为 0 code。
-  float PitchFinalPos_rad = 0.7f; // 送料时俯仰最终要到的角度，单位 rad。
-  // 下面三个行程都从皮带开始送料的位置算起，单位 code。
-  int32_t PitchStartRaise_code = 100000; // 送到这里开始抬出口。
-  int32_t ClampStartRelax_code = 800000; // 送到这里减小夹持电流上限，保持当前开度。
-  int32_t FeedPosSum_code = 1000000; // 这一趟总共送多远。
-  float grip_current_a = 2.0f; // 正常夹住物块用的电流，单位 A。
-  float feed_grip_current_a = 1.0f; // 末段轻夹物块用的电流，单位 A。
-};
-
 struct CatchBlockPairEnable
 {
   // -1 空闲，0 提交失能，1 提交使能。
@@ -107,8 +95,7 @@ struct CatchBlockDebug
   CatchBlockM2006 left_lift, right_lift, left_clamp, right_clamp;
   CatchBlockFeed left_feed, right_feed;
   CatchBlockJ4310 left_pitch, right_pitch;
-  uint8_t command; // Keil 从 0 写 1 至 4 触发对应动作组，固件不清零。
-  CatchBlockAction4Settings action4;
+  uint8_t command; // Keil 从 0 写 1 至 5 触发对应动作组，固件不清零。
 };
 
 class CatchBlockDriver
@@ -173,6 +160,10 @@ public:
   bool ActionPrepared() const;
   /** @brief 查询两侧夹紧是否已确认。 @note 送料固定开度时仍保留夹紧确认。 */
   bool ClampsHolding() const;
+  /** @brief 退出保夹并设置双侧开合目标。 @note 目标是全开零点起算的转子 code，由 Control 应用。 */
+  void SetFeedWhileRelaxClampTargets(float left_code, float right_code);
+  /** @brief 查询预开指令是否已被 Control 处理。 @note 与开合实测位置一起判断预开完成。 */
+  bool FeedWhileRelaxClampTargetsApplied() const { return !action_.move_clamp; }
 
 private:
   // 动作任务写入，Control 消费 M2006 请求，App 消费俯仰请求。
@@ -187,6 +178,9 @@ private:
     bool hold_feed = false;
     bool hold_pitch = false;
     bool hold_opening = false;
+    bool move_clamp = false;
+    float left_clamp_code = 0.0f;
+    float right_clamp_code = 0.0f;
   };
 
   class M2006
@@ -234,6 +228,8 @@ private:
     void ApplyPairCommands(bool disable_all);
     /** @brief 应用成组相对步进、绝对送料和停止请求。 @note 由左输送轴控制回调调用。 */
     void ApplyFeedCommands();
+    /** @brief 切到位置闭环并设置单侧开合目标。 @note 单位为回零坐标系下的转子 code。 */
+    void SetClampAbsoluteTarget(float target_code);
     /** @brief 停止当前轴的位置运动。 @note 只在控制任务内重置位置目标。 */
     void HoldCurrentPosition();
     /** @brief 请求从实测位置重新回零。 @note 在控制任务中调用，清除待执行的开合步进。 */

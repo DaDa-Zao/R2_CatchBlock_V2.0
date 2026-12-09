@@ -140,6 +140,21 @@ void CatchBlockDriver::M2006::ApplyPairCommands(bool disable_all)
     right_->RequestClampGrip();
     pair.grip = false;
   }
+  else if (action_->move_clamp)
+  {
+    // 与手动步进一样，由 Control 写位置环，失能的轴丢弃本次指令。
+    *signals_.target = 0.0f;
+    *right.target = 0.0f;
+    if (!disable_all && Homed() && signals_.settings->enable_flag && motor_.driver.online)
+    {
+      SetClampAbsoluteTarget(action_->left_clamp_code);
+    }
+    if (!disable_all && right_->Homed() && right.settings->enable_flag && right_->motor_.driver.online)
+    {
+      right_->SetClampAbsoluteTarget(action_->right_clamp_code);
+    }
+    action_->move_clamp = false;
+  }
 }
 
 void CatchBlockDriver::M2006::ApplyFeedCommands()
@@ -183,6 +198,16 @@ void CatchBlockDriver::M2006::ApplyFeedCommands()
       *right.target = step;
     }
   }
+}
+
+void CatchBlockDriver::M2006::SetClampAbsoluteTarget(float target_code)
+{
+  if (clamp_holding_ || clamp_grip_ticks_ != 0)
+  {
+    clamp_holding_ = false;
+    HoldClampOpening();
+  }
+  motor_.SetPos(clamp_origin_code_ + signals_.settings->direction * target_code);
 }
 
 void CatchBlockDriver::M2006::HoldCurrentPosition()
@@ -479,10 +504,16 @@ int16_t CatchBlockDriver::M2006::Control(void *context)
   }
   else if (signals.relative_position)
   {
+    const float step = *signals.target;
     if (axis.clamp_grip_ticks_ != 0)
     {
       *signals.target = 0.0f;
-      if (enable)
+      if (enable && step < 0.0f && std::isfinite(step))
+      {
+        // 手动张开显式退出保夹，目标不得超过回零时的全开位置。
+        axis.SetClampAbsoluteTarget(fmaxf(0.0f, position_code + step));
+      }
+      else if (enable)
       {
         clamped = axis.RunClampGrip(position_code);
       }
@@ -491,10 +522,9 @@ int16_t CatchBlockDriver::M2006::Control(void *context)
         axis.clamp_grip_ticks_ = 0;
       }
     }
-    else if (enable && *signals.target != 0.0f)
+    else if (enable && step != 0.0f)
     {
       axis.clamp_holding_ = false;
-      const float step = *signals.target;
       motor.SetPos(static_cast<float>(feedback.total_angle) + direction * step);
       *signals.target = 0.0f; // 步进已接收，位置环继续保持本次换算出的目标。
     }
@@ -750,6 +780,16 @@ bool CatchBlockDriver::ActionPrepared() const
 bool CatchBlockDriver::ClampsHolding() const
 {
   return m2006_[1].Holding() && m2006_[4].Holding();
+}
+
+void CatchBlockDriver::SetFeedWhileRelaxClampTargets(float left_code, float right_code)
+{
+  const uint32_t mask = __get_PRIMASK();
+  __disable_irq();
+  action_.left_clamp_code = left_code;
+  action_.right_clamp_code = right_code;
+  action_.move_clamp = true;
+  __set_PRIMASK(mask);
 }
 
 void CatchBlockDriver::RunPitch(volatile CatchBlockDebug &debug)

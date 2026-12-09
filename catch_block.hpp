@@ -1,6 +1,27 @@
 #pragma once
 #include "System.hpp"
 #include "catch_block_driver.hpp"
+
+struct CatchBlockAction4Settings
+{
+  float lift_code;
+  float PitchFinalPos_rad;
+  int32_t PitchStartRaise_code;
+  int32_t ClampStartRelax_code;
+  int32_t FeedPosSum_code;
+  float grip_current_a;
+  float feed_grip_current_a;
+};
+
+struct CatchBlockFeedWhileRelaxSettings
+{
+  int32_t clamp_start_relax; // 皮带启动前的单侧张开距离，计入最大张开量。
+  int32_t feed_sum_code; // 双侧各自的正行程，单位转子 code。
+  int32_t clamp_max_relax; // 单侧最大张开距离，单位转子 code。
+  float k; // 单侧开合 code / 输送 code。
+  int8_t direction; // +1 往外输送，-1 往内输送。
+};
+
 class CatchBlock final : public Application
 {
   SINGLETON(CatchBlock) : Application("CatchBlock") {}
@@ -9,6 +30,8 @@ public:
   static volatile CatchBlockDebug debug; // Keil Watch 的八轴目标、使能与反馈。
   /** @brief 接收 Keil 的动作组指令。 @note 仅由 StateCore 任务调用，等待时挂起该任务。 */
   void ProcessDebugCommand();
+  /** @brief 顺序执行双向输送与开合联动。 @note 由动作任务在轴使能且开合回零后调用，到位返回 true。 */
+  bool FeedWhileRelax(const CatchBlockFeedWhileRelaxSettings &settings);
 private:
   /** @brief 顺序执行取块动作组 1。 @note App 和 Control 任务在等待期间继续运行。 */
   void RunAction1();
