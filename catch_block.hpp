@@ -20,6 +20,9 @@ struct CatchBlockFeedWhileRelaxSettings
   int32_t clamp_max_relax; // 单侧最大张开距离，单位转子 code。
   float k; // 单侧开合 code / 输送 code。
   int8_t direction; // +1 往外输送，-1 往内输送。
+  float left_clamp_current_threshold_a; // 左侧收拢电流上沿，单位 A。
+  float right_clamp_current_threshold_a; // 右侧收拢电流上沿，单位 A。
+  float clamp_current_relax_gain; // 每超出电流上沿 1 A 对应的额外张开量，单位 code/A。
 };
 
 class CatchBlock final : public Application

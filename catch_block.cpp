@@ -14,11 +14,14 @@ static constexpr CatchBlockAction4Settings action4_settings{
 };
 
 static constexpr CatchBlockFeedWhileRelaxSettings action5_settings{
-    30000,   // clamp_start_relax，单侧先松开的转子 code。
-    700000, // feed_sum_code，单侧输送总行程，填正的转子 code。
-    120000,  // clamp_max_relax，单侧从夹紧位置起最多张开的转子 code。
-    0.4f,   // k，单侧开合 code / 输送 code。
-    -1,     // direction，+1 往外输送，-1 往内输送。
+    30000,    // clamp_start_relax，单侧先松开的转子 code。
+    800000,   // feed_sum_code，单侧输送总行程，填正的转子 code。
+    120000,   // clamp_max_relax，单侧从夹紧位置起最多张开的转子 code。
+    0.25f,     // k，单侧开合 code / 输送 code。
+    -1,       // direction，+1 往外输送，-1 往内输送。
+    1.3f,     // left_clamp_current_threshold_a，左侧收拢电流上沿，单位 A。
+    1.3f,     // right_clamp_current_threshold_a，右侧收拢电流上沿，单位 A。
+    12000.0f, // clamp_current_relax_gain，电流补偿系数，单位 code/A。
 };
 
 volatile CatchBlockDebug CatchBlock::debug{
@@ -62,7 +65,7 @@ void CatchBlock::Start()
       1800,                       // 正常步长，目标约 108 mm/s。
       3000.0f,                    // 夹紧 z3 阈值，rad/s²，实机试调值。
       10,                         // 连续确认约 50 ms。
-      1.0f,                       // 保夹电流，A，实机试调初值。
+      2.0f,                       // 保夹电流，A，实机试调初值。
       110 * 3331,                 // 单侧闭合上限 110 mm，按实测 code/mm 换算。
   };
   constexpr CatchBlockDriver::ClampGripSettings right_clamp_grip{
@@ -71,7 +74,7 @@ void CatchBlock::Start()
       1800,                       // 正常步长，目标约 108 mm/s。
       3000.0f,                    // 夹紧 z3 阈值，rad/s²，实机试调值。
       10,                         // 连续确认约 50 ms。
-      1.0f,                       // 保夹电流，A，实机试调初值。
+      2.0f,                       // 保夹电流，A，实机试调初值。
       110 * 3331,                 // 单侧闭合上限 110 mm，按实测 code/mm 换算。
   };
   driver_.Init(debug, pitch_speed, left_clamp_homing, right_clamp_homing,
@@ -489,6 +492,27 @@ bool CatchBlock::FeedWhileRelax(const CatchBlockFeedWhileRelaxSettings &settings
   driver_.MoveFeedTo(static_cast<float>(left_start_code + feed_delta),
                      static_cast<float>(right_start_code + feed_delta));
 
+  struct ClampRelax
+  {
+    float filtered_closing_current_a;
+    float relax_code;
+  };
+  ClampRelax left_relax{0.0f, start_relax_code};
+  ClampRelax right_relax{0.0f, start_relax_code};
+  const auto update_relax = [&](const volatile CatchBlockM2006 &clamp, float threshold_a,
+                                float base_relax_code, ClampRelax &relax)
+  {
+    // 电流统一为收拢方向为正，再以 5 ms 的节拍低通。
+    constexpr float current_filter_alpha = 0.2f;
+    const float closing_current_a = clamp.motor.direction * clamp.current_a;
+    relax.filtered_closing_current_a +=
+        current_filter_alpha * (closing_current_a - relax.filtered_closing_current_a);
+    const float excess_current_a = fmaxf(0.0f, relax.filtered_closing_current_a - threshold_a);
+    const float target_relax_code = base_relax_code + settings.clamp_current_relax_gain * excess_current_a;
+    // 电流回落后保持本趟已让出的开度。
+    relax.relax_code = fminf(settings.clamp_max_relax, fmaxf(relax.relax_code, target_relax_code));
+  };
+
   float feed_progress_code = 0.0f;
   while (!debug.disable_all)
   {
@@ -496,8 +520,11 @@ bool CatchBlock::FeedWhileRelax(const CatchBlockFeedWhileRelaxSettings &settings
     const float right_travel = FeedWhileRelaxTravel(right_start_code, debug.right_feed.position_code, direction);
     // 两侧共用较快皮带达到的行程，避免卡住的一侧因行程落后而少张开。
     feed_progress_code = fmaxf(feed_progress_code, fmaxf(left_travel, right_travel));
-    const float relax_code = fminf(settings.clamp_max_relax, start_relax_code + settings.k * feed_progress_code);
-    driver_.SetFeedWhileRelaxClampTargets(left_grip_code - relax_code, right_grip_code - relax_code);
+    const float base_relax_code = start_relax_code + settings.k * feed_progress_code;
+    update_relax(debug.left_clamp, settings.left_clamp_current_threshold_a, base_relax_code, left_relax);
+    update_relax(debug.right_clamp, settings.right_clamp_current_threshold_a, base_relax_code, right_relax);
+    driver_.SetFeedWhileRelaxClampTargets(left_grip_code - left_relax.relax_code,
+                                         right_grip_code - right_relax.relax_code);
 
     if (fabsf(left_travel - total_code) <= feed_tolerance_code &&
         fabsf(right_travel - total_code) <= feed_tolerance_code)
